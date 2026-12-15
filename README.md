@@ -70,6 +70,8 @@ AuxiliaryOS `kernel.kern` 与 `initramfs.cpio`：
   `libs/VERSIONS` 的 31 个 pin（共 33 个子模块，另含 2 个 EFI fixture 仓库）。
   `git.savannah.gnu.org` 在 runner 上不可达，grub/gnulib 两个 fixture 子模块改从 GitHub
   镜像（`rhboot/grub2`、`coreutils/gnulib`）拉取相同 pin 提交。
+- vhdmap 还需要 `winf2fs` 的 `boot/bootdisk.h` 与 `core/`；workflow 会拉取
+  `lateautumn233/winf2fs` @ `910a8e94edb16728fec7734368500f60c1951a4d` 并设置 `WINF2FS`。
 - 配置：按 `lateautumn233/kexec` @ `1c11d06cb668cfe45adb095bb5600adc7da2a99e` 的
   `scripts/build-auxos.sh`，先 `sm8750_defconfig`，再用
   `configs/warsaw-kexec_defconfig` 覆盖；关闭
