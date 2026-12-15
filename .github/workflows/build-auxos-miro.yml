@@ -84,11 +84,16 @@ jobs:
           git submodule sync --recursive
           git submodule update --init --recursive --jobs 8
           test "$(git rev-parse HEAD)" = "$AUX_COMMIT"
-          git submodule status --recursive | tee "$GITHUB_WORKSPACE/submodules.txt"
+          # Verify the 33 submodules recorded by the superproject (31 libs/VERSIONS
+          # pins + 2 EFI fixture repos).  Nested test-only submodules such as
+          # quickjs's test262 are optional and are not part of the superproject.
+          git submodule status | tee "$GITHUB_WORKSPACE/submodules.txt"
           if grep -Eq '^[-+]' "$GITHUB_WORKSPACE/submodules.txt"; then
-            echo "FAIL: some submodules are missing or not at their pinned commit" >&2
+            echo "FAIL: a superproject submodule is missing or not at its pinned commit" >&2
             exit 1
           fi
+          total="$(wc -l < "$GITHUB_WORKSPACE/submodules.txt")"
+          test "$total" -eq 33
           pins=0
           while read -r path pin rest; do
             actual="$(git -C "$path" rev-parse HEAD)"
@@ -99,10 +104,9 @@ jobs:
             pins=$((pins + 1))
           done < <(awk '!/^#/ && NF >= 2 { print $1, $2 }' libs/VERSIONS)
           test "$pins" -eq 31
-          total="$(wc -l < "$GITHUB_WORKSPACE/submodules.txt")"
           {
             echo "AuxiliaryOS commit: $(git rev-parse HEAD)"
-            echo "submodule_total=${total}"
+            echo "superproject_submodules=${total}"
             echo "libs_VERSIONS_pins_verified=${pins}"
           } | tee "$GITHUB_WORKSPACE/auxos-facts.txt"
           echo "kexec=$(git -C ../../ rev-parse HEAD)"
