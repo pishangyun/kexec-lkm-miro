@@ -48,8 +48,14 @@ Workflow 会校验三个固定提交、AArch64 ELF 类型、加载器无 `PT_INT
 
 ## 产物
 
-请从本仓库的 [Releases](../../releases) 页面下载。GitHub Actions 每次运行也会上传名为
-`kexec-lkm-miro-android15-6.6` 的 artifact（保留 90 天）。
+当前构建发布：[miro-android15-6.6-ddk-20261216](https://github.com/pishangyun/kexec-lkm-miro/releases/tag/miro-android15-6.6-ddk-20261216)。
+
+- [kexec_lkm.ko](https://github.com/pishangyun/kexec-lkm-miro/releases/download/miro-android15-6.6-ddk-20261216/kexec_lkm.ko)
+- [kexec-lkm](https://github.com/pishangyun/kexec-lkm-miro/releases/download/miro-android15-6.6-ddk-20261216/kexec-lkm)
+- [SHA256SUMS](https://github.com/pishangyun/kexec-lkm-miro/releases/download/miro-android15-6.6-ddk-20261216/SHA256SUMS)
+- [BUILD-INFO.txt](https://github.com/pishangyun/kexec-lkm-miro/releases/download/miro-android15-6.6-ddk-20261216/BUILD-INFO.txt)
+
+GitHub Actions 每次运行也会上传名为 `kexec-lkm-miro-android15-6.6` 的 artifact（保留 90 天）。
 
 重新构建：在本仓库 Actions 页面运行 **Build kexec-lkm for miro (android15-6.6, 4K)**，
 或执行 `gh workflow run build.yml`。
