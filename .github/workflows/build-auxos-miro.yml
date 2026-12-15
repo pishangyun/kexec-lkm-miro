@@ -164,22 +164,10 @@ jobs:
           O="$GITHUB_WORKSPACE/build-auxos-miro"
           DEFCONFIG="$GITHUB_WORKSPACE/kexec/configs/warsaw-kexec_defconfig"
           mkdir -p "$O"
+          # $(shell ...) does not inherit variables that make only exports for
+          # recipes (GNU make 4.3); print-folder reads the build root from O.
+          export O
           cd "$SRC"
-          # Temporary diagnostic: report what print-folder sees for object flags.
-          printf '%s\n' '#!/bin/sh' \
-            'echo "PFDEBUG arg=[$1] O=[$O] real=[$(realpath -- "$O" 2>&1)]" >&2' \
-            "exec '$O/utils/print-folder' \"\$@\"" > "$O/pf-debug"
-          chmod +x "$O/pf-debug"
-          python3 - "$SRC/Makefile" <<'PY'
-          import sys
-          from pathlib import Path
-          p = Path(sys.argv[1])
-          s = p.read_text()
-          n = s.count('$(shell $(O)/utils/print-folder $@)')
-          s = s.replace('$(shell $(O)/utils/print-folder $@)', '$(shell $(O)/pf-debug $@)')
-          p.write_text(s)
-          print(f'print-folder diagnostic wrapper installed in {n} rules')
-          PY
           # The reference kexec scripts/build-auxos.sh uses O=$SRC/build-warsaw.
           # The pinned AuxiliaryOS now refuses any build directory inside the
           # source tree, so run the same kconfig and make commands with an
@@ -287,6 +275,7 @@ jobs:
             echo "Build flags: ARCH=arm64 LTO=0 CFLAGS=-Wno-error=format-security"
             echo "Build directory: ${O} (out-of-tree)"
             echo "Build recipe adaptation: the reference kexec scripts/build-auxos.sh uses O=src/AuxiliaryOS/build-warsaw; pinned AuxiliaryOS ${AUX_COMMIT} refuses build directories inside the source tree, so the same kconfig and make commands are run with an out-of-tree O."
+            echo "Environment adaptation: O is exported to the environment because the object rules resolve target-specific flags through print-folder, which reads O from its environment; GNU make 4.3's shell() function does not inherit recipe-only exports."
             echo "Final make targets: kernel.kern initramfs.cpio (the reference script ran a bare make; in this Makefile the first target is the toolchain stamp, so the two required artifacts are requested explicitly)"
             echo "Config audit:"
             sed 's/^/  /' config-audit.txt
