@@ -1,0 +1,346 @@
+name: Build AuxiliaryOS for miro (SM8750, 4K)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-auxos-miro
+  cancel-in-progress: false
+
+env:
+  KEXEC_REPO: lateautumn233/kexec
+  KEXEC_COMMIT: 1c11d06cb668cfe45adb095bb5600adc7da2a99e
+  AUX_REPO: lateautumn233/AuxiliaryOS
+  AUX_BRANCH: winufs/warsaw
+  AUX_COMMIT: 887339c40982f78aa3267ec2085c97b98c99a180
+  PATCH_REPO: lateautumn233/kexec-win
+  PATCH_COMMIT: 7f94f0907c36242433f180ffa5fb6a6c74f21140
+
+jobs:
+  build:
+    name: Cloud build AuxiliaryOS miro (kernel.kern + initramfs.cpio)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      RELEASE_TAG: auxos-miro-887339c-${{ github.run_number }}-${{ github.run_attempt }}
+
+    steps:
+      - name: Check out this build repository
+        uses: actions/checkout@v4
+
+      - name: Check out kexec (build-auxos.sh and warsaw-kexec_defconfig)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.KEXEC_REPO }}
+          ref: ${{ env.KEXEC_COMMIT }}
+          path: kexec
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out kexec-win (generic patches)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PATCH_REPO }}
+          ref: ${{ env.PATCH_COMMIT }}
+          path: kexec-win
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install aarch64 GCC 14 and host build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-14-aarch64-linux-gnu g++-14-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu gcc-14 g++-14 \
+            bison flex cpio libelf-dev zlib1g-dev libfdt-dev
+          cross="$RUNNER_TEMP/aarch64-linux-gnu"
+          mkdir -p "$cross"
+          ln -sf /usr/bin/aarch64-linux-gnu-gcc-14 "$cross/aarch64-linux-gnu-gcc"
+          ln -sf /usr/bin/aarch64-linux-gnu-g++-14 "$cross/aarch64-linux-gnu-g++"
+          for tool in as ar ld nm objcopy objdump ranlib strip; do
+            ln -sf "/usr/bin/aarch64-linux-gnu-$tool" "$cross/aarch64-linux-gnu-$tool"
+          done
+          "$cross/aarch64-linux-gnu-gcc" --version | head -1
+          gcc-14 --version | head -1
+
+      - name: Fetch AuxiliaryOS winufs/warsaw with all submodules (pinned)
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          test "$(git -C kexec rev-parse HEAD)" = "$KEXEC_COMMIT"
+          test "$(git -C kexec-win rev-parse HEAD)" = "$PATCH_COMMIT"
+          mkdir -p kexec/src
+          git clone --recurse-submodules --jobs 8 --branch "$AUX_BRANCH" \
+            "https://github.com/${AUX_REPO}.git" kexec/src/AuxiliaryOS
+          cd kexec/src/AuxiliaryOS
+          git checkout --detach "$AUX_COMMIT"
+          git submodule sync --recursive
+          git submodule update --init --recursive --jobs 8
+          test "$(git rev-parse HEAD)" = "$AUX_COMMIT"
+          git submodule status --recursive | tee "$GITHUB_WORKSPACE/submodules.txt"
+          if grep -Eq '^[-+]' "$GITHUB_WORKSPACE/submodules.txt"; then
+            echo "FAIL: some submodules are missing or not at their pinned commit" >&2
+            exit 1
+          fi
+          pins=0
+          while read -r path pin rest; do
+            actual="$(git -C "$path" rev-parse HEAD)"
+            test "$actual" = "$pin" || {
+              echo "FAIL: $path is $actual, libs/VERSIONS pins $pin" >&2
+              exit 1
+            }
+            pins=$((pins + 1))
+          done < <(awk '!/^#/ && NF >= 2 { print $1, $2 }' libs/VERSIONS)
+          test "$pins" -eq 31
+          total="$(wc -l < "$GITHUB_WORKSPACE/submodules.txt")"
+          {
+            echo "AuxiliaryOS commit: $(git rev-parse HEAD)"
+            echo "submodule_total=${total}"
+            echo "libs_VERSIONS_pins_verified=${pins}"
+          } | tee "$GITHUB_WORKSPACE/auxos-facts.txt"
+          echo "kexec=$(git -C ../../ rev-parse HEAD)"
+          echo "AuxiliaryOS=$(git rev-parse HEAD)"
+          echo "libfdt=$(git -C libs/libfdt/upstream rev-parse HEAD)"
+
+      - name: Apply kexec-win generic patches when they apply cleanly
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd kexec/src/AuxiliaryOS
+          log="$GITHUB_WORKSPACE/patch-application.log"
+          : > "$log"
+          applied=0
+          for patch in "$GITHUB_WORKSPACE"/kexec-win/patches/generic/*.patch; do
+            name="$(basename "$patch")"
+            if git apply --reverse --check "$patch" >/dev/null 2>&1; then
+              result="ALREADY-PRESENT"
+            elif git apply --check "$patch" >/dev/null 2>&1; then
+              git apply "$patch"
+              result="APPLIED"
+              applied=$((applied + 1))
+            else
+              result="SKIPPED-CONFLICT"
+            fi
+            printf '%s: %s\n' "$name" "$result" | tee -a "$log"
+          done
+          echo "patches_applied=${applied}" | tee -a "$GITHUB_WORKSPACE/auxos-facts.txt"
+          if [ "$applied" -gt 0 ]; then
+            git -c user.name="github-actions[bot]" \
+                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                commit -am "ci: apply kexec-win generic patches"
+          fi
+          echo "auxos_build_commit=$(git rev-parse HEAD)" | tee -a "$GITHUB_WORKSPACE/auxos-facts.txt"
+
+      - name: Build AuxiliaryOS (sm8750_defconfig + warsaw-kexec_defconfig, GCC, LTO=0)
+        shell: bash
+        env:
+          CROSS_COMPILE: ${{ runner.temp }}/aarch64-linux-gnu/aarch64-linux-gnu-
+          HOSTCC: gcc-14
+          HOSTCXX: g++-14
+        run: |
+          set -eo pipefail
+          cd kexec
+          bash scripts/build-auxos.sh 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Audit kconfig overlay and output files
+        shell: bash
+        run: |
+          set -euo pipefail
+          AUX=kexec/src/AuxiliaryOS
+          O="$AUX/build-warsaw"
+          cfg="$O/.config"
+          test -f "$cfg"
+          {
+            echo "kconfig audit: $cfg"
+            for s in MMC CHARGER_SC96231 BATTERY_BQ27XXX QCOM_FASTRPC; do
+              if grep -q "^CONFIG_${s}=y" "$cfg"; then
+                echo "FAIL: CONFIG_${s} is enabled" >&2
+                exit 1
+              fi
+              echo "  CONFIG_${s}: disabled"
+            done
+            for s in UFS QCOM_SOC SERIAL_QCOM WATCHDOG_QCOM PINCTRL_QCOM DISPLAY_MSM; do
+              grep -q "^CONFIG_${s}=y" "$cfg" || {
+                echo "FAIL: CONFIG_${s} is not enabled" >&2
+                exit 1
+              }
+              echo "  CONFIG_${s}: enabled"
+            done
+          } | tee "$GITHUB_WORKSPACE/config-audit.txt"
+
+          test -s "$O/kernel.kern"
+          test -s "$O/initramfs.cpio"
+          test "$(dd if="$O/kernel.kern" bs=1 skip=56 count=4 status=none | od -An -tx1 | tr -d ' \n')" = "41524d64"
+          test "$(head -c6 "$O/initramfs.cpio")" = "070701"
+
+          {
+            echo "config_sha256=$(sha256sum "$cfg" | awk '{print $1}')"
+            echo "warsaw_defconfig_sha256=$(sha256sum kexec/configs/warsaw-kexec_defconfig | awk '{print $1}')"
+            echo "kernel_kern_size=$(stat -c%s "$O/kernel.kern")"
+            echo "initramfs_cpio_size=$(stat -c%s "$O/initramfs.cpio")"
+            echo "kernel_image_magic=ARM\\x64 @ offset 56"
+            echo "initramfs_format=newc (070701)"
+          } | tee "$GITHUB_WORKSPACE/build-facts.txt"
+          file "$O/kernel.kern" "$O/initramfs.cpio"
+          sha256sum "$O/kernel.kern" "$O/initramfs.cpio"
+
+      - name: Assemble artifacts and BUILD-INFO
+        shell: bash
+        env:
+          CROSS_COMPILE: ${{ runner.temp }}/aarch64-linux-gnu/aarch64-linux-gnu-
+        run: |
+          set -euo pipefail
+          AUX=kexec/src/AuxiliaryOS
+          O="$AUX/build-warsaw"
+          mkdir -p artifacts
+          cp "$O/kernel.kern" artifacts/kernel.kern
+          cp "$O/initramfs.cpio" artifacts/initramfs.cpio
+          chmod 0644 artifacts/kernel.kern artifacts/initramfs.cpio
+          (
+            cd artifacts
+            sha256sum kernel.kern initramfs.cpio > SHA256SUMS
+          )
+          kernel_sha="$(awk '$2 == "kernel.kern" { print $1 }' artifacts/SHA256SUMS)"
+          initramfs_sha="$(awk '$2 == "initramfs.cpio" { print $1 }' artifacts/SHA256SUMS)"
+          cc_version="$("$CROSS_COMPILE"gcc --version | head -1)"
+          binutils_version="$(aarch64-linux-gnu-ld --version | head -1)"
+          hostcc_version="$(gcc-14 --version | head -1)"
+          vbar_ref="$(grep -n 'if(!handoff->mmu.vbar)' "$AUX/kernel/kexec/arm64/prepare.c" | head -1 || true)"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            echo "Target device: Redmi K80 Pro (miro, 24122RKC7C, SM8750, 4K pages)"
+            echo "Build purpose: AuxiliaryOS kernel + initramfs for kexec_lkm handoff"
+            echo "Kernel page size: 4096 (AuxiliaryOS arm64 is 4K-only)"
+            echo "AuxiliaryOS source: https://github.com/${AUX_REPO} @ ${AUX_COMMIT} (branch ${AUX_BRANCH})"
+            echo "AuxiliaryOS build commit after patches: $(git -C "$AUX" rev-parse HEAD)"
+            echo "kexec reference (scripts/build-auxos.sh, configs/warsaw-kexec_defconfig): https://github.com/${KEXEC_REPO} @ ${KEXEC_COMMIT}"
+            echo "kexec-win patch source: https://github.com/${PATCH_REPO} @ ${PATCH_COMMIT}"
+            echo "Base defconfig: sm8750_defconfig"
+            echo "Overlay defconfig: configs/warsaw-kexec_defconfig"
+            echo "Cross compiler: ${cc_version}"
+            echo "Binutils: ${binutils_version}"
+            echo "Host compiler: ${hostcc_version}"
+            echo "Build flags: ARCH=arm64 LTO=0 CFLAGS=-Wno-error=format-security"
+            echo "Config audit:"
+            sed 's/^/  /' config-audit.txt
+            echo "Source/submodule facts:"
+            sed 's/^/  /' auxos-facts.txt
+            echo "Build facts:"
+            sed 's/^/  /' build-facts.txt
+            echo "kexec-win generic patches:"
+            sed 's/^/  /' patch-application.log
+            echo "  status meanings: APPLIED = applied by this run; ALREADY-PRESENT = exact patch already present in branch (verified with git apply --reverse --check); SKIPPED-CONFLICT = did not apply cleanly"
+            echo "Patch notes:"
+            echo "  - 0005 (kexec/arm64: default VBAR to the handoff vectors) is already present in winufs/warsaw at ${AUX_COMMIT}:"
+            echo "      ${vbar_ref}"
+            echo "  - 0001/0003/0006/0008/0009 did not apply as text; the branch already contains equivalent functionality (runtime memory-attributes snapshot, MMIO EFI_MEMORY_RUNTIME, vhdmap --scan, bootmenu volume naming)."
+            echo "  - 0002/0007 are already present; 0004 is the only generic patch applied by this run."
+            echo "Board/DTS note: AuxiliaryOS upstream has no miro-specific defconfig; the kexec project's warsaw-kexec_defconfig overlay is used as specified. AuxiliaryOS is DT-driven; the device DT is supplied by the loader."
+            echo "kernel.kern: $(stat -c%s artifacts/kernel.kern) bytes, sha256 ${kernel_sha}"
+            echo "initramfs.cpio: $(stat -c%s artifacts/initramfs.cpio) bytes, sha256 ${initramfs_sha}"
+            echo "Workflow: ${run_url}"
+            echo "Release tag: ${RELEASE_TAG}"
+            echo "Build time (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "Runner: $(uname -srm); $(nproc) CPUs"
+          } > artifacts/BUILD-INFO.txt
+          cat artifacts/BUILD-INFO.txt
+          echo "--- SHA256SUMS ---"
+          cat artifacts/SHA256SUMS
+
+          cat > RELEASE_NOTES.md <<EOF
+          # AuxiliaryOS for Redmi K80 Pro (miro) — kexec_lkm handoff
+
+          Cloud-built on GitHub Actions (ubuntu-24.04); no local build, no device connection,
+          no flashing and no partition changes.
+
+          - Target: Redmi K80 Pro (miro, 24122RKC7C, SM8750, 4K pages)
+          - AuxiliaryOS: lateautumn233/AuxiliaryOS @ ${AUX_COMMIT} (branch ${AUX_BRANCH})
+          - Build config: sm8750_defconfig + kexec's configs/warsaw-kexec_defconfig
+          - Cross compiler: ${cc_version}
+          - LTO=0; CFLAGS=-Wno-error=format-security
+          - kexec-win generic patches: 0004 applied; 0002/0005/0007 already present; 0001/0003/0006/0008/0009 did not apply as text (equivalent code already upstream)
+
+          ## Assets
+
+          - kernel.kern — SHA-256 \`${kernel_sha}\`
+          - initramfs.cpio — SHA-256 \`${initramfs_sha}\`
+          - SHA256SUMS
+          - BUILD-INFO.txt
+
+          Build log and patch application log are attached to the workflow run:
+          ${run_url}
+          EOF
+
+      - name: Upload AuxiliaryOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: auxos-miro-${{ github.run_number }}-${{ github.run_attempt }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Create GitHub Release with the four deliverables
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -s artifacts/kernel.kern
+          test -s artifacts/initramfs.cpio
+          test -s artifacts/SHA256SUMS
+          test -s artifacts/BUILD-INFO.txt
+          gh release create "$RELEASE_TAG" \
+            artifacts/kernel.kern \
+            artifacts/initramfs.cpio \
+            artifacts/SHA256SUMS \
+            artifacts/BUILD-INFO.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "AuxiliaryOS 887339c for miro (SM8750, 4K)" \
+            --notes-file RELEASE_NOTES.md
+
+      - name: Upload build and patch logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: auxos-miro-logs-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            build.log
+            patch-application.log
+            config-audit.txt
+            submodules.txt
+            auxos-facts.txt
+            build-facts.txt
+            artifacts/BUILD-INFO.txt
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Publish links to the workflow summary
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## AuxiliaryOS miro (SM8750, 4K) cloud build"
+            echo
+            echo "- Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "- Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
+            echo "- Artifact: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}#artifacts"
+            echo
+            echo "### SHA256SUMS"
+            echo '```'
+            cat artifacts/SHA256SUMS
+            echo '```'
+            echo
+            echo "### Patch status"
+            echo '```'
+            cat patch-application.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -60,6 +60,34 @@ GitHub Actions 每次运行也会上传名为 `kexec-lkm-miro-android15-6.6` 的
 重新构建：在本仓库 Actions 页面运行 **Build kexec-lkm for miro (android15-6.6, 4K)**，
 或执行 `gh workflow run build.yml`。
 
+## AuxiliaryOS（miro / kexec_lkm 跳转）
+
+[`build-auxos-miro.yml`](.github/workflows/build-auxos-miro.yml) 在云端构建用于 kexec 跳转的
+AuxiliaryOS `kernel.kern` 与 `initramfs.cpio`：
+
+- 源码：`lateautumn233/AuxiliaryOS` @ `887339c40982f78aa3267ec2085c97b98c99a180`
+  （`winufs/warsaw`），用 `git clone --recurse-submodules` 拉全子模块；逐项校验
+  `libs/VERSIONS` 的 31 个 pin（共 33 个子模块，另含 2 个 EFI fixture 仓库）。
+- 配置：按 `lateautumn233/kexec` @ `1c11d06cb668cfe45adb095bb5600adc7da2a99e` 的
+  `scripts/build-auxos.sh`，先 `sm8750_defconfig`，再用
+  `configs/warsaw-kexec_defconfig` 覆盖；关闭
+  MMC/CHARGER_SC96231/BATTERY_BQ27XXX/QCOM_FASTRPC，保留 UFS/QCOM_SOC 等。
+- 工具链：`aarch64-linux-gnu-gcc-14`（支持 C23），LTO=0，
+  `CFLAGS=-Wno-error=format-security`。
+- 补丁：尝试 `lateautumn233/kexec-win` @ `7f94f0907c36242433f180ffa5fb6a6c74f21140`
+  的 `patches/generic/*.patch`；只有能干净应用的才应用，已存在/冲突的逐条写入
+  `BUILD-INFO.txt`。关键补丁 0005（kexec arm64 默认 VBAR）在该分支已存在。
+- 产物：`kernel.kern`、`initramfs.cpio`、`SHA256SUMS`、`BUILD-INFO.txt`；同时上传为
+  workflow artifact 并创建 Release（tag: `auxos-miro-887339c-<run>-<attempt>`）。
+
+> [!NOTE]
+> AuxiliaryOS 上游没有 miro 专用 defconfig；本构建按指定使用 kexec 项目的
+> `warsaw-kexec_defconfig`（SM8750 平台配置）。AuxiliaryOS 由 DTB 驱动，设备 DT 由
+> 跳转加载器提供，产物本身不绑定某个机型的 DTB。
+
+重新构建：在 Actions 页面运行 **Build AuxiliaryOS for miro (SM8750, 4K)**，或执行
+`gh workflow run build-auxos-miro.yml`。
+
 ## 范围
 
 本仓库只做云端编译和产物发布，不连接手机，不执行 `adb`/`fastboot`，不刷写或修改任何分区。
