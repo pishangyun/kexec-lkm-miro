@@ -184,8 +184,11 @@ jobs:
               exit 1
             }
           done
-          make O="$O" ARCH=arm64 LTO=0 CFLAGS="-Wno-error=format-security" -j"$(nproc)" 2>&1 \
-            | tee -a "$GITHUB_WORKSPACE/build.log"
+          # With this pinned source, the first make target is the toolchain stamp,
+          # so a bare `make` only checks the compiler.  Ask for the two required
+          # artifacts explicitly (the reference script ran a bare make).
+          make O="$O" ARCH=arm64 LTO=0 CFLAGS="-Wno-error=format-security" -j"$(nproc)" \
+            kernel.kern initramfs.cpio 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
           ls -la "$O/kernel.kern" "$O/initramfs.cpio"
 
       - name: Audit kconfig overlay and output files
@@ -268,6 +271,7 @@ jobs:
             echo "Build flags: ARCH=arm64 LTO=0 CFLAGS=-Wno-error=format-security"
             echo "Build directory: ${O} (out-of-tree)"
             echo "Build recipe adaptation: the reference kexec scripts/build-auxos.sh uses O=src/AuxiliaryOS/build-warsaw; pinned AuxiliaryOS ${AUX_COMMIT} refuses build directories inside the source tree, so the same kconfig and make commands are run with an out-of-tree O."
+            echo "Final make targets: kernel.kern initramfs.cpio (the reference script ran a bare make; in this Makefile the first target is the toolchain stamp, so the two required artifacts are requested explicitly)"
             echo "Config audit:"
             sed 's/^/  /' config-audit.txt
             echo "Source/submodule facts:"
