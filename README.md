@@ -74,6 +74,9 @@ AuxiliaryOS `kernel.kern` 与 `initramfs.cpio`：
   `scripts/build-auxos.sh`，先 `sm8750_defconfig`，再用
   `configs/warsaw-kexec_defconfig` 覆盖；关闭
   MMC/CHARGER_SC96231/BATTERY_BQ27XXX/QCOM_FASTRPC，保留 UFS/QCOM_SOC 等。
+  该参考脚本原本把 `O` 放在源码树内（`src/AuxiliaryOS/build-warsaw`），而固定在
+  `887339c` 的 AuxiliaryOS 会拒绝源码树内的 build 目录；因此用同样的 kconfig 与
+  `make` 命令改为源码树外的 `O`。
 - 工具链：`aarch64-linux-gnu-gcc-14`（支持 C23），LTO=0，
   `CFLAGS=-Wno-error=format-security`。
 - 补丁：尝试 `lateautumn233/kexec-win` @ `7f94f0907c36242433f180ffa5fb6a6c74f21140`

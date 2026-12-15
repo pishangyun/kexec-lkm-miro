@@ -159,15 +159,40 @@ jobs:
           HOSTCXX: g++-14
         run: |
           set -eo pipefail
-          cd kexec
-          bash scripts/build-auxos.sh 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          SRC="$GITHUB_WORKSPACE/kexec/src/AuxiliaryOS"
+          O="$GITHUB_WORKSPACE/build-auxos-miro"
+          DEFCONFIG="$GITHUB_WORKSPACE/kexec/configs/warsaw-kexec_defconfig"
+          mkdir -p "$O"
+          cd "$SRC"
+          # The reference kexec scripts/build-auxos.sh uses O=$SRC/build-warsaw.
+          # The pinned AuxiliaryOS now refuses any build directory inside the
+          # source tree, so run the same kconfig and make commands with an
+          # out-of-tree O.  Everything else follows the reference script.
+          make O="$O" ARCH=arm64 sm8750_defconfig 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          ARCH=arm64 srctree="$SRC" KCONFIG_CONFIG="$O/.config" \
+            "$O/scripts/kconfig/conf" --defconfig="$DEFCONFIG" "$SRC/Kconfig" 2>&1 \
+            | tee -a "$GITHUB_WORKSPACE/build.log"
+          for s in MMC CHARGER_SC96231 BATTERY_BQ27XXX QCOM_FASTRPC; do
+            if grep -q "^CONFIG_${s}=y" "$O/.config"; then
+              echo "FAIL: CONFIG_${s} still enabled" >&2
+              exit 1
+            fi
+          done
+          for s in UFS QCOM_SOC SERIAL_QCOM WATCHDOG_QCOM PINCTRL_QCOM DISPLAY_MSM; do
+            grep -q "^CONFIG_${s}=y" "$O/.config" || {
+              echo "FAIL: CONFIG_${s} missing" >&2
+              exit 1
+            }
+          done
+          make O="$O" ARCH=arm64 LTO=0 CFLAGS="-Wno-error=format-security" -j"$(nproc)" 2>&1 \
+            | tee -a "$GITHUB_WORKSPACE/build.log"
+          ls -la "$O/kernel.kern" "$O/initramfs.cpio"
 
       - name: Audit kconfig overlay and output files
         shell: bash
         run: |
           set -euo pipefail
-          AUX=kexec/src/AuxiliaryOS
-          O="$AUX/build-warsaw"
+          O="$GITHUB_WORKSPACE/build-auxos-miro"
           cfg="$O/.config"
           test -f "$cfg"
           {
@@ -211,7 +236,7 @@ jobs:
         run: |
           set -euo pipefail
           AUX=kexec/src/AuxiliaryOS
-          O="$AUX/build-warsaw"
+          O="$GITHUB_WORKSPACE/build-auxos-miro"
           mkdir -p artifacts
           cp "$O/kernel.kern" artifacts/kernel.kern
           cp "$O/initramfs.cpio" artifacts/initramfs.cpio
@@ -241,6 +266,8 @@ jobs:
             echo "Binutils: ${binutils_version}"
             echo "Host compiler: ${hostcc_version}"
             echo "Build flags: ARCH=arm64 LTO=0 CFLAGS=-Wno-error=format-security"
+            echo "Build directory: ${O} (out-of-tree)"
+            echo "Build recipe adaptation: the reference kexec scripts/build-auxos.sh uses O=src/AuxiliaryOS/build-warsaw; pinned AuxiliaryOS ${AUX_COMMIT} refuses build directories inside the source tree, so the same kconfig and make commands are run with an out-of-tree O."
             echo "Config audit:"
             sed 's/^/  /' config-audit.txt
             echo "Source/submodule facts:"
