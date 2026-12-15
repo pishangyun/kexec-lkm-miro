@@ -78,6 +78,8 @@ AuxiliaryOS `kernel.kern` 与 `initramfs.cpio`：
   `887339c` 的 AuxiliaryOS 会拒绝源码树内的 build 目录；因此用同样的 kconfig 与
   `make` 命令改为源码树外的 `O`。此外该 Makefile 的首个目标是 toolchain 检查，
   裸 `make` 只会检查编译器，所以最终显式构建 `kernel.kern initramfs.cpio`。
+  `O` 还必须导出到 shell 环境：对象规则用 `print-folder` 按 `O` 选择 target flags，
+  而 GNU make 4.3 的 `$(shell ...)` 不会继承仅对 recipe 生效的导出变量。
 - 工具链：`aarch64-linux-gnu-gcc-14`（支持 C23），LTO=0，
   `CFLAGS=-Wno-error=format-security`。
 - 补丁：尝试 `lateautumn233/kexec-win` @ `7f94f0907c36242433f180ffa5fb6a6c74f21140`
