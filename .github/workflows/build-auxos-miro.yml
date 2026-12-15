@@ -18,6 +18,8 @@ env:
   AUX_COMMIT: 887339c40982f78aa3267ec2085c97b98c99a180
   PATCH_REPO: lateautumn233/kexec-win
   PATCH_COMMIT: 7f94f0907c36242433f180ffa5fb6a6c74f21140
+  WINF2FS_REPO: lateautumn233/winf2fs
+  WINF2FS_COMMIT: 910a8e94edb16728fec7734368500f60c1951a4d
 
 jobs:
   build:
@@ -49,6 +51,15 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Check out winf2fs (vhdmap bootdisk.h/core dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.WINF2FS_REPO }}
+          ref: ${{ env.WINF2FS_COMMIT }}
+          path: winf2fs
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Install aarch64 GCC 14 and host build dependencies
         shell: bash
         run: |
@@ -77,6 +88,7 @@ jobs:
           set -euo pipefail
           test "$(git -C kexec rev-parse HEAD)" = "$KEXEC_COMMIT"
           test "$(git -C kexec-win rev-parse HEAD)" = "$PATCH_COMMIT"
+          test "$(git -C winf2fs rev-parse HEAD)" = "$WINF2FS_COMMIT"
           mkdir -p kexec/src
           # git.savannah.gnu.org is unreachable from the hosted runner.  The two
           # EFI fixture submodules live there; fetch the identical pinned commits
@@ -118,6 +130,7 @@ jobs:
             echo "libs_VERSIONS_pins_verified=${pins}"
             echo "grub_mirror=https://github.com/rhboot/grub2.git (savannah unreachable; same pinned commit)"
             echo "gnulib_mirror=https://github.com/coreutils/gnulib.git (savannah unreachable; same pinned commit)"
+            echo "winf2fs_commit=$(git -C "$GITHUB_WORKSPACE/winf2fs" rev-parse HEAD)"
           } | tee "$GITHUB_WORKSPACE/auxos-facts.txt"
           echo "kexec=$(git -C ../../ rev-parse HEAD)"
           echo "AuxiliaryOS=$(git rev-parse HEAD)"
@@ -167,6 +180,8 @@ jobs:
           # $(shell ...) does not inherit variables that make only exports for
           # recipes (GNU make 4.3); print-folder reads the build root from O.
           export O
+          # vhdmap includes bootdisk.h and the f2fs core from winf2fs.
+          export WINF2FS="$GITHUB_WORKSPACE/winf2fs"
           cd "$SRC"
           # The reference kexec scripts/build-auxos.sh uses O=$SRC/build-warsaw.
           # The pinned AuxiliaryOS now refuses any build directory inside the
@@ -267,6 +282,7 @@ jobs:
             echo "AuxiliaryOS build commit after patches: $(git -C "$AUX" rev-parse HEAD)"
             echo "kexec reference (scripts/build-auxos.sh, configs/warsaw-kexec_defconfig): https://github.com/${KEXEC_REPO} @ ${KEXEC_COMMIT}"
             echo "kexec-win patch source: https://github.com/${PATCH_REPO} @ ${PATCH_COMMIT}"
+            echo "vhdmap dependency: https://github.com/${WINF2FS_REPO} @ ${WINF2FS_COMMIT} (WINF2FS provides boot/bootdisk.h and core/)"
             echo "Base defconfig: sm8750_defconfig"
             echo "Overlay defconfig: configs/warsaw-kexec_defconfig"
             echo "Cross compiler: ${cc_version}"
@@ -311,6 +327,7 @@ jobs:
 
           - Target: Redmi K80 Pro (miro, 24122RKC7C, SM8750, 4K pages)
           - AuxiliaryOS: lateautumn233/AuxiliaryOS @ ${AUX_COMMIT} (branch ${AUX_BRANCH})
+          - vhdmap dependency: lateautumn233/winf2fs @ ${WINF2FS_COMMIT}
           - Build config: sm8750_defconfig + kexec's configs/warsaw-kexec_defconfig
           - Cross compiler: ${cc_version}
           - LTO=0; CFLAGS=-Wno-error=format-security
