@@ -165,6 +165,21 @@ jobs:
           DEFCONFIG="$GITHUB_WORKSPACE/kexec/configs/warsaw-kexec_defconfig"
           mkdir -p "$O"
           cd "$SRC"
+          # Temporary diagnostic: report what print-folder sees for object flags.
+          printf '%s\n' '#!/bin/sh' \
+            'echo "PFDEBUG arg=[$1] O=[$O] real=[$(realpath -- "$O" 2>&1)]" >&2' \
+            "exec '$O/utils/print-folder' \"\$@\"" > "$O/pf-debug"
+          chmod +x "$O/pf-debug"
+          python3 - "$SRC/Makefile" <<'PY'
+          import sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          s = p.read_text()
+          n = s.count('$(shell $(O)/utils/print-folder $@)')
+          s = s.replace('$(shell $(O)/utils/print-folder $@)', '$(shell $(O)/pf-debug $@)')
+          p.write_text(s)
+          print(f'print-folder diagnostic wrapper installed in {n} rules')
+          PY
           # The reference kexec scripts/build-auxos.sh uses O=$SRC/build-warsaw.
           # The pinned AuxiliaryOS now refuses any build directory inside the
           # source tree, so run the same kconfig and make commands with an
