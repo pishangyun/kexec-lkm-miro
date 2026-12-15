@@ -13,6 +13,17 @@ GitHub Actions 云端构建仓库，为 **Redmi K80 Pro（miro / 24122RKC7C / SM
 android15-6.6 GKI, 4K pages, CFI_CLANG=y, SCS=y
 ```
 
+> [!IMPORTANT]
+> **DDK 镜像与目标内核并非完全一致。** 2026-12-16 实测，当前
+> `ghcr.io/ylarod/ddk-min:android15-6.6` 内的 `kernel.release` 是
+> `6.6.127-4k-g46a034eca005-dirty`，而目标内核是
+> `6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k`。
+> 因此，按本仓库指定 DDK 镜像编译出的模块，其 `vermagic` 为
+> `6.6.127-4k-g46a034eca005-dirty ...`，**不是目标内核的精确 vermagic**。
+> 镜像的 4K 页、`CFI_CLANG=y`、`SCS=y` 配置与目标特征一致；但目标内核的精确
+> vermagic 及符号 CRC 需要目标内核源码/`Module.symvers` 才能生成，本镜像无法提供。
+> 加载该模块可能需要强制/忽略 vermagic 的加载路径，不能将其视为无需处理的精确版本。
+
 ## 构建方式
 
 在 GitHub Actions 的 `ubuntu-latest` runner 上完成，不在本地编译，也不下载本地工具链：
@@ -30,8 +41,10 @@ android15-6.6 GKI, 4K pages, CFI_CLANG=y, SCS=y
 | AuxiliaryOS | `lateautumn233/AuxiliaryOS`（`winufs/warsaw`） | `887339c40982f78aa3267ec2085c97b98c99a180` |
 | libfdt / dtc 子模块 | `git.kernel.org/pub/scm/utils/dtc/dtc.git` | `039a99414e778332d8f9c04cbd3072e1dcc62798` |
 
-Workflow 会校验三个提交、AArch64 ELF 类型、加载器无 `PT_INTERP`/`NEEDED`
-以及模块 `vermagic` 是否与目标内核一致，全部通过后才上传产物。
+Workflow 会校验三个固定提交、AArch64 ELF 类型、加载器无 `PT_INTERP`/`NEEDED`，
+以及 DDK 内核确实启用了 4K 页、`CFI_CLANG`、SCS。模块 `vermagic` 会写入
+`BUILD-INFO.txt` 并在不匹配目标时给出明确的告警；构建仍按指定的 DDK 镜像完成，
+不会用其它内核替换它。
 
 ## 产物
 

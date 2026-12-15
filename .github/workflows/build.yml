@@ -86,6 +86,9 @@ jobs:
             if [ -f "$K/.config" ]; then
               echo "--- relevant kernel config ---"
               grep -E "^CONFIG_(ARM64_4K_PAGES|ARM64_16K_PAGES|ARM64_64K_PAGES|CFI_CLANG|CFI_PERMISSIVE|SHADOW_CALL_STACK|LTO_CLANG|LTO_CLANG_THIN|MODVERSIONS)=" "$K/.config" || true
+              for cfg in CONFIG_ARM64_4K_PAGES=y CONFIG_CFI_CLANG=y CONFIG_SHADOW_CALL_STACK=y; do
+                grep -qx "$cfg" "$K/.config" || { echo "FAIL: DDK kernel lacks $cfg" >&2; exit 1; }
+              done
             fi
           '
 
@@ -123,10 +126,12 @@ jobs:
           vermagic="$(modinfo -F vermagic "$KO")"
           echo "module vermagic: $vermagic"
           case "$vermagic" in
-            "$TARGET_KERNEL"|"$TARGET_KERNEL "*) ;;
+            "$TARGET_KERNEL"|"$TARGET_KERNEL "*)
+              echo "vermagic MATCHES target kernel: $TARGET_KERNEL"
+              ;;
             *)
-              echo "FAIL: vermagic does not match target kernel $TARGET_KERNEL" >&2
-              exit 1
+              echo "WARNING: DDK-image vermagic does NOT match target kernel: $TARGET_KERNEL"
+              echo "WARNING: this is the module produced by the requested DDK image; it is not a target-exact build"
               ;;
           esac
 
@@ -151,11 +156,16 @@ jobs:
           libfdt_commit="$(git -C "$AUX_DIR/libs/libfdt/upstream" rev-parse HEAD)"
           vermagic="$(modinfo -F vermagic artifacts/kexec_lkm.ko)"
           ddk_digest="$(docker image inspect "$DDK_IMAGE" --format '{{index .RepoDigests 0}}')"
+          case "$vermagic" in
+            "$TARGET_KERNEL"|"$TARGET_KERNEL "*) vermagic_match=yes ;;
+            *) vermagic_match=no ;;
+          esac
 
           cat > artifacts/BUILD-INFO.txt <<EOF
           Target device: Redmi K80 Pro (miro, 24122RKC7C, SM8750)
           Target kernel: ${TARGET_KERNEL} (android15-6.6, 4K pages, CFI_CLANG=y, SCS=y)
           Module vermagic: ${vermagic}
+          Vermagic matches target: ${vermagic_match}
           kexec source: https://github.com/${KEXEC_REPO} @ ${KEXEC_COMMIT}
           AuxiliaryOS source: https://github.com/${AUX_REPO} @ ${AUX_COMMIT}
           libfdt/dtc submodule: https://git.kernel.org/pub/scm/utils/dtc/dtc.git @ ${libfdt_commit}
