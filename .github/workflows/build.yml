@@ -1,0 +1,184 @@
+name: Build kexec-lkm for miro (android15-6.6, 4K)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: build-kexec-lkm-miro
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  KEXEC_REPO: lateautumn233/kexec
+  KEXEC_COMMIT: 1c11d06cb668cfe45adb095bb5600adc7da2a99e
+  AUX_REPO: lateautumn233/AuxiliaryOS
+  AUX_COMMIT: 887339c40982f78aa3267ec2085c97b98c99a180
+  LIBFDT_COMMIT: 039a99414e778332d8f9c04cbd3072e1dcc62798
+  DDK_IMAGE: ghcr.io/ylarod/ddk-min:android15-6.6
+  TARGET_KERNEL: 6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k
+
+jobs:
+  build:
+    name: Build module and static loader (cloud, DDK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out this build repository
+        uses: actions/checkout@v4
+
+      - name: Check out kexec source (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.KEXEC_REPO }}
+          ref: ${{ env.KEXEC_COMMIT }}
+          path: kexec
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Fetch AuxiliaryOS source and its libfdt submodule (pinned)
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          AUX_DIR=kexec/src/AuxiliaryOS
+          git init "$AUX_DIR"
+          git -C "$AUX_DIR" remote add origin "https://github.com/${AUX_REPO}.git"
+          git -C "$AUX_DIR" fetch --depth 1 origin "$AUX_COMMIT"
+          git -C "$AUX_DIR" checkout --detach FETCH_HEAD
+          git -C "$AUX_DIR" submodule update --init --depth 1 libs/libfdt/upstream
+
+          test "$(git -C kexec rev-parse HEAD)" = "$KEXEC_COMMIT"
+          test "$(git -C "$AUX_DIR" rev-parse HEAD)" = "$AUX_COMMIT"
+          test "$(git -C "$AUX_DIR/libs/libfdt/upstream" rev-parse HEAD)" = "$LIBFDT_COMMIT"
+          test -f "$AUX_DIR/libs/libfdt/upstream/libfdt/fdt.c"
+          echo "kexec=$(git -C kexec rev-parse HEAD)"
+          echo "AuxiliaryOS=$(git -C "$AUX_DIR" rev-parse HEAD)"
+          echo "libfdt=$(git -C "$AUX_DIR/libs/libfdt/upstream" rev-parse HEAD)"
+
+      - name: Install aarch64 cross compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross kmod
+
+      - name: Build static aarch64 loader (upstream build-user.sh)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash kexec/scripts/build-user.sh
+
+      - name: Inspect the DDK image kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm "$DDK_IMAGE" bash -lc '
+            set -e
+            K=/opt/ddk/kdir/$(ls /opt/ddk/kdir)
+            echo "KDIR=$K"
+            echo -n "kernel.release: "
+            cat "$K/include/config/kernel.release"
+            if [ -f "$K/.config" ]; then
+              echo "--- relevant kernel config ---"
+              grep -E "^CONFIG_(ARM64_4K_PAGES|ARM64_16K_PAGES|ARM64_64K_PAGES|CFI_CLANG|CFI_PERMISSIVE|SHADOW_CALL_STACK|LTO_CLANG|LTO_CLANG_THIN|MODVERSIONS)=" "$K/.config" || true
+            fi
+          '
+
+      - name: Build kexec_lkm.ko in DDK container (upstream build-module.sh)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash kexec/scripts/build-module.sh
+
+      - name: Validate ELF format, static linkage, and module vermagic
+        shell: bash
+        run: |
+          set -euo pipefail
+          KO=kexec/dist/android15-6.6/kexec_lkm.ko
+          LOADER=kexec/dist/kexec-lkm
+
+          test -s "$KO"
+          test -s "$LOADER"
+          file "$KO" "$LOADER"
+
+          ko_machine="$(readelf -h "$KO" | awk '/Machine:/ { print $2 }')"
+          loader_machine="$(readelf -h "$LOADER" | awk '/Machine:/ { print $2 }')"
+          test "$ko_machine" = "AArch64"
+          test "$loader_machine" = "AArch64"
+
+          if readelf -l "$LOADER" | grep -q 'INTERP'; then
+            echo "FAIL: loader has a PT_INTERP segment (not static)" >&2
+            exit 1
+          fi
+          if readelf -d "$LOADER" | grep -q 'NEEDED'; then
+            echo "FAIL: loader has dynamic NEEDED entries" >&2
+            exit 1
+          fi
+
+          vermagic="$(modinfo -F vermagic "$KO")"
+          echo "module vermagic: $vermagic"
+          case "$vermagic" in
+            "$TARGET_KERNEL"|"$TARGET_KERNEL "*) ;;
+            *)
+              echo "FAIL: vermagic does not match target kernel $TARGET_KERNEL" >&2
+              exit 1
+              ;;
+          esac
+
+          echo "--- module .modinfo ---"
+          modinfo "$KO"
+          echo "--- loader file type ---"
+          file "$LOADER"
+
+      - name: Assemble artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          KO=kexec/dist/android15-6.6/kexec_lkm.ko
+          LOADER=kexec/dist/kexec-lkm
+          AUX_DIR=kexec/src/AuxiliaryOS
+
+          mkdir -p artifacts
+          cp "$KO" artifacts/kexec_lkm.ko
+          cp "$LOADER" artifacts/kexec-lkm
+          chmod 0644 artifacts/kexec_lkm.ko artifacts/kexec-lkm
+
+          libfdt_commit="$(git -C "$AUX_DIR/libs/libfdt/upstream" rev-parse HEAD)"
+          vermagic="$(modinfo -F vermagic artifacts/kexec_lkm.ko)"
+          ddk_digest="$(docker image inspect "$DDK_IMAGE" --format '{{index .RepoDigests 0}}')"
+
+          cat > artifacts/BUILD-INFO.txt <<EOF
+          Target device: Redmi K80 Pro (miro, 24122RKC7C, SM8750)
+          Target kernel: ${TARGET_KERNEL} (android15-6.6, 4K pages, CFI_CLANG=y, SCS=y)
+          Module vermagic: ${vermagic}
+          kexec source: https://github.com/${KEXEC_REPO} @ ${KEXEC_COMMIT}
+          AuxiliaryOS source: https://github.com/${AUX_REPO} @ ${AUX_COMMIT}
+          libfdt/dtc submodule: https://git.kernel.org/pub/scm/utils/dtc/dtc.git @ ${libfdt_commit}
+          DDK image: ${DDK_IMAGE} (${ddk_digest})
+          Workflow: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          Build time (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)
+          Runner: $(uname -srm)
+          EOF
+
+          (
+            cd artifacts
+            sha256sum kexec_lkm.ko kexec-lkm > SHA256SUMS
+          )
+
+          cat artifacts/BUILD-INFO.txt
+          echo "--- SHA256SUMS ---"
+          cat artifacts/SHA256SUMS
+          file artifacts/kexec_lkm.ko artifacts/kexec-lkm
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kexec-lkm-miro-android15-6.6
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 90
