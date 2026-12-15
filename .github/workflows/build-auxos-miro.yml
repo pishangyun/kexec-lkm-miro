@@ -57,7 +57,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             gcc-14-aarch64-linux-gnu g++-14-aarch64-linux-gnu \
             binutils-aarch64-linux-gnu gcc-14 g++-14 \
-            bison flex cpio libelf-dev zlib1g-dev libfdt-dev
+            bison flex cpio libelf-dev zlib1g-dev libfdt-dev \
+            device-tree-compiler gettext lz4 zstd xz-utils
           cross="$RUNNER_TEMP/aarch64-linux-gnu"
           mkdir -p "$cross"
           ln -sf /usr/bin/aarch64-linux-gnu-gcc-14 "$cross/aarch64-linux-gnu-gcc"
