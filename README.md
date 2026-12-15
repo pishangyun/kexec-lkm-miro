@@ -68,6 +68,8 @@ AuxiliaryOS `kernel.kern` 与 `initramfs.cpio`：
 - 源码：`lateautumn233/AuxiliaryOS` @ `887339c40982f78aa3267ec2085c97b98c99a180`
   （`winufs/warsaw`），用 `git clone --recurse-submodules` 拉全子模块；逐项校验
   `libs/VERSIONS` 的 31 个 pin（共 33 个子模块，另含 2 个 EFI fixture 仓库）。
+  `git.savannah.gnu.org` 在 runner 上不可达，grub/gnulib 两个 fixture 子模块改从 GitHub
+  镜像（`rhboot/grub2`、`coreutils/gnulib`）拉取相同 pin 提交。
 - 配置：按 `lateautumn233/kexec` @ `1c11d06cb668cfe45adb095bb5600adc7da2a99e` 的
   `scripts/build-auxos.sh`，先 `sm8750_defconfig`，再用
   `configs/warsaw-kexec_defconfig` 覆盖；关闭

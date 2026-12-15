@@ -77,6 +77,13 @@ jobs:
           test "$(git -C kexec rev-parse HEAD)" = "$KEXEC_COMMIT"
           test "$(git -C kexec-win rev-parse HEAD)" = "$PATCH_COMMIT"
           mkdir -p kexec/src
+          # git.savannah.gnu.org is unreachable from the hosted runner.  The two
+          # EFI fixture submodules live there; fetch the identical pinned commits
+          # from GitHub mirrors (both commits verified present in those mirrors).
+          git config --global url."https://github.com/rhboot/grub2.git".insteadOf \
+            "https://git.savannah.gnu.org/git/grub.git"
+          git config --global url."https://github.com/coreutils/gnulib.git".insteadOf \
+            "https://git.savannah.gnu.org/git/gnulib.git"
           git clone --recurse-submodules --jobs 8 --branch "$AUX_BRANCH" \
             "https://github.com/${AUX_REPO}.git" kexec/src/AuxiliaryOS
           cd kexec/src/AuxiliaryOS
@@ -108,6 +115,8 @@ jobs:
             echo "AuxiliaryOS commit: $(git rev-parse HEAD)"
             echo "superproject_submodules=${total}"
             echo "libs_VERSIONS_pins_verified=${pins}"
+            echo "grub_mirror=https://github.com/rhboot/grub2.git (savannah unreachable; same pinned commit)"
+            echo "gnulib_mirror=https://github.com/coreutils/gnulib.git (savannah unreachable; same pinned commit)"
           } | tee "$GITHUB_WORKSPACE/auxos-facts.txt"
           echo "kexec=$(git -C ../../ rev-parse HEAD)"
           echo "AuxiliaryOS=$(git rev-parse HEAD)"
