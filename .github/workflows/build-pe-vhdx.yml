@@ -196,7 +196,8 @@ jobs:
             Expand-Archive 'inputs\win11-boot-files.zip' -DestinationPath "$env:TEMP\winboot" -Force
             $dstBoot = "${v}:\Windows\Boot"
             if (Test-Path $dstBoot) {
-              & icacls.exe $dstBoot /grant '*S-1-5-32-544:(OI)(CI)F' /C /T /Q | Out-Null
+              & takeown.exe /f $dstBoot /a /r /d y | Select-Object -Last 2
+              & icacls.exe $dstBoot /grant '*S-1-5-32-544:(OI)(CI)F' /C /T /Q | Select-Object -Last 3
               Copy-Item "$env:TEMP\winboot\Boot\EFI" "$dstBoot\EFI" -Recurse -Force
             } else {
               Copy-Item "$env:TEMP\winboot\Boot" $dstBoot -Recurse -Force
