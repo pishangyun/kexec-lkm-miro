@@ -40,7 +40,6 @@ jobs:
             try { Import-Module Hyper-V -ErrorAction SilentlyContinue } catch { Write-Host "Import-Module failed: $($_.Exception.Message)" }
           }
           Get-Command New-VHD -ErrorAction SilentlyContinue | Format-List Name,Source
-          Get-WindowsOptionalFeature -Online -ErrorAction SilentlyContinue | Where-Object FeatureName -match 'Hyper-V' | Select-Object FeatureName,State | Format-Table -AutoSize
 
       - name: Download Inf2Cat (WDK x64 nupkg) for catalog generation
         shell: pwsh
@@ -63,28 +62,28 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $sig = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' | Sort-Object FullName -Descending | Select-Object -First 1).FullName
           if (-not $sig) { throw 'signtool missing' }
-          $pwd = 'MiroTest123'
-          $ss = ConvertTo-SecureString $pwd -AsPlainText -Force
+          $pfxpass = 'MiroTest123'
+          $ss = ConvertTo-SecureString $pfxpass -AsPlainText -Force
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Miro WoA Test' -KeyUsage DigitalSignature -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(3) -KeyExportPolicy Exportable
           New-Item -ItemType Directory -Force signed | Out-Null
           $cer = Join-Path $PWD 'signed\miro-test.cer'
           $pfx = Join-Path $PWD 'signed\miro-test.pfx'
           [IO.File]::WriteAllBytes($cer, $cert.RawData)
-          [IO.File]::WriteAllBytes($pfx, $cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $pwd))
+          [IO.File]::WriteAllBytes($pfx, $cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $pfxpass))
           Test-Path $cer; Test-Path $pfx
           "CERT_THUMB=$($cert.Thumbprint)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "CERT_SUBJECT=$($cert.Subject)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           Copy-Item inputs\winufs.sys signed\winufs.sys -Force
           Copy-Item inputs\winufs.inf signed\winufs.inf -Force
           Copy-Item inputs\f2fsvd.sys signed\f2fsvd.sys -Force
-          & $sig sign /fd sha256 /f $pfx /p $pwd signed\winufs.sys | Select-Object -Last 2
+          & $sig sign /fd sha256 /f $pfx /p $pfxpass signed\winufs.sys | Select-Object -Last 2
           if ($LASTEXITCODE) { throw 'sign winufs.sys' }
-          & $sig sign /fd sha256 /f $pfx /p $pwd signed\f2fsvd.sys | Select-Object -Last 2
+          & $sig sign /fd sha256 /f $pfx /p $pfxpass signed\f2fsvd.sys | Select-Object -Last 2
           if ($LASTEXITCODE) { throw 'sign f2fsvd.sys' }
           & $env:INF2CAT /driver:"$PWD\signed" /os:10_VB_ARM64 /verbose | Select-Object -Last 8
           if ($LASTEXITCODE) { throw 'Inf2Cat' }
           Test-Path signed\winufs.cat
-          & $sig sign /fd sha256 /f $pfx /p $pwd signed\winufs.cat | Select-Object -Last 2
+          & $sig sign /fd sha256 /f $pfx /p $pfxpass signed\winufs.cat | Select-Object -Last 2
           if ($LASTEXITCODE) { throw 'sign winufs.cat' }
           & $sig verify /pa /v signed\winufs.sys | Select-Object -First 5
           Get-ChildItem signed | Select-Object Name, Length
