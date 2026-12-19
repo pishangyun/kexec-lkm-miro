@@ -83,6 +83,7 @@ typedef struct miro_touch{
 	bool worker_started;
 	bool stopping;
 	uint32_t frames, events, bad, transfers;
+	uint32_t nack_errs, crc_errs;
 	uint8_t last_pkt[4];
 	uint8_t last_rx[4];
 	uint16_t active_mask;
@@ -181,10 +182,13 @@ static int miro_read(miro_touch*ts,uint8_t addr,uint8_t*out,unsigned length){
 		miro_pin_drive(ts,MIRO_PIN_CS,true);
 		miro_delay_us(10);
 		ts->transfers++;
-		if((rx[3]&0xA0U)==0){
+		if((rx[3]&0xA0U)!=0){
+			ts->nack_errs++;
+		}else{
 			expected=miro_crc16(out,length);
 			actual=(uint16_t)crc_lo|((uint16_t)crc_hi<<8);
 			if(expected==actual)return 0;
+			ts->crc_errs++;
 		}
 		miro_delay_us(1000);
 	}
@@ -279,24 +283,62 @@ static void miro_process(miro_touch*ts,const uint8_t*buf,unsigned length){
 static int miro_worker(void*arg){
 	miro_touch*ts=arg;
 	uint8_t buf[MIRO_PKT_SIZE];
-	bool logged=false;
+	unsigned long polls=0,asserted_polls=0;
+	unsigned printed=0;
+	bool was_asserted=false;
+	bool first_stat=true;
 	dev_info(ts->dev,"miro-touch polling worker started");
 	while(!__atomic_load_n(&ts->stopping,__ATOMIC_ACQUIRE)){
-		int r=miro_read(ts,MIRO_REG_TOUCH_DATA,buf,sizeof(buf));
-		if(!r){
-			ts->bad=0;
-			if(!logged){
-				dev_info(ts->dev,"first touch report: %02x %02x %02x %02x %02x %02x",
-					buf[0],buf[1],buf[2],buf[3],buf[4],buf[5]);
-				logged=true;
-			}
-			miro_process(ts,buf,sizeof(buf));
-		}else{
-			ts->bad++;
-			if(ts->bad==1U||(ts->bad&(ts->bad-1U))==0U)
-				dev_warn(ts->dev,"touch data read failed: %s (count %u)",strerror(r),ts->bad);
+		uint32_t io=miro_read_reg32(ts,MIRO_PIN_IRQ,4U);
+		bool asserted=(io&1U)==0U;
+		bool do_read;
+		if(asserted)asserted_polls++;
+		if(asserted!=was_asserted){
+			dev_info(ts->dev,"irq line %s (io=%#x, poll=%lu)",asserted?"asserted":"released",io,polls);
+			was_asserted=asserted;
 		}
-		msleep(10);
+		/* Poll on the IRQ level; keep a slow heartbeat read when idle. */
+		do_read=asserted||(polls%20U)==0U;
+		if(do_read){
+			int r=miro_read(ts,MIRO_REG_TOUCH_DATA,buf,sizeof(buf));
+			if(!r){
+				ts->bad=0;
+				if(printed<24U){
+					dev_info(ts->dev,"touch frame: %02x %02x %02x %02x %02x %02x %02x %02x mode=%u pts=%u",
+						buf[0],buf[1],buf[2],buf[3],buf[4],buf[5],buf[6],buf[7],
+						buf[1]>>4,buf[1]&0x0FU);
+					printed++;
+				}
+				miro_process(ts,buf,sizeof(buf));
+			}else{
+				ts->bad++;
+				if(asserted&&ts->bad<=3U)
+					dev_info(ts->dev,"asserted read failed: %s rx=%02x %02x %02x %02x",
+						strerror(r),ts->last_rx[0],ts->last_rx[1],ts->last_rx[2],ts->last_rx[3]);
+				if(ts->bad==1U||(ts->bad&(ts->bad-1U))==0U)
+					dev_warn(ts->dev,"touch data read failed: %s (count %u)",strerror(r),ts->bad);
+				/* UEFI's working single-touch path reads 14 bytes from 0x01. */
+				if(asserted){
+					int r14=miro_read(ts,MIRO_REG_TOUCH_DATA,buf,14U);
+					if(!r14){
+						dev_info(ts->dev,"short touch frame: %02x %02x %02x %02x %02x %02x %02x %02x mode=%u pts=%u",
+							buf[0],buf[1],buf[2],buf[3],buf[4],buf[5],buf[6],buf[7],
+							buf[1]>>4,buf[1]&0x0FU);
+						ts->bad=0;
+						miro_process(ts,buf,14U);
+					}
+				}
+			}
+		}
+		if(polls%500U==0U&&(!first_stat||polls>0U)){
+			dev_info(ts->dev,"stat poll=%lu asserted=%lu transfers=%u frames=%u events=%u bad=%u nack=%u crc=%u io=%#x rx=%02x %02x %02x %02x",
+				polls,asserted_polls,ts->transfers,ts->frames,ts->events,ts->bad,
+				ts->nack_errs,ts->crc_errs,io,
+				ts->last_rx[0],ts->last_rx[1],ts->last_rx[2],ts->last_rx[3]);
+			first_stat=false;
+		}
+		polls++;
+		msleep(5);
 	}
 	dev_info(ts->dev,"miro-touch polling worker stopped");
 	return 0;
@@ -378,6 +420,13 @@ static int miro_hw_init(miro_touch*ts){
 		ts->saved_ctl[0],ts->saved_ctl[1],ts->saved_ctl[2],ts->saved_ctl[3],
 		ts->saved_ctl[4],ts->saved_ctl[5],ts->saved_ctl[6]);
 
+	/* IRQ line: input with pull-up (mirrors the UEFI driver's pin setup). */
+	{
+		uint32_t irq_ctl=(ts->saved_ctl[6]&~(0x3CU|BIT(9)))|3U;
+		if(irq_ctl&BIT(11))irq_ctl|=BIT(12);
+		miro_write_reg32(ts,MIRO_PIN_IRQ,0U,irq_ctl);
+	}
+
 	/* AVDD (fixed touch rail, active high on GPIO 114). */
 	miro_write_reg32(ts,MIRO_PIN_AVDD,0U,miro_gpio_mux(ts->saved_ctl[4],true,0));
 	miro_pin_drive(ts,MIRO_PIN_AVDD,true);
@@ -412,16 +461,25 @@ static int miro_hw_init(miro_touch*ts){
 		id_h,id_l,r,ts->last_rx[0],ts->last_rx[1],ts->last_rx[2],ts->last_rx[3]);
 	if(r||id_h!=MIRO_CHIP_ID_H||id_l!=MIRO_CHIP_ID_L)return r?r:ENODEV;
 
-	if(!miro_read_reg(ts,MIRO_REG_INT_ACK,&value)&&value!=0){
-		r=miro_write_reg(ts,MIRO_REG_INT_ACK,0);
-		if(r)dev_warn(ts->dev,"clear INT_ACK failed: %s",strerror(r));
-		msleep(20);
+	{
+		uint8_t ack_val=0,pwr_val=0;
+		int rr;
+		rr=miro_read_reg(ts,MIRO_REG_INT_ACK,&ack_val);
+		dev_info(ts->dev,"init INT_ACK read: %02x (r=%d)",ack_val,rr);
+		if(!rr&&ack_val!=0){
+			r=miro_write_reg(ts,MIRO_REG_INT_ACK,0);
+			if(r)dev_warn(ts->dev,"clear INT_ACK failed: %s",strerror(r));
+			msleep(20);
+		}
+		rr=miro_read_reg(ts,MIRO_REG_POWER_MODE,&pwr_val);
+		dev_info(ts->dev,"init POWER_MODE read: %02x (r=%d)",pwr_val,rr);
+		if(!rr&&pwr_val!=0){
+			r=miro_write_reg(ts,MIRO_REG_POWER_MODE,0);
+			if(r)dev_warn(ts->dev,"clear POWER_MODE failed: %s",strerror(r));
+			msleep(20);
+		}
 	}
-	if(!miro_read_reg(ts,MIRO_REG_POWER_MODE,&value)&&value!=0){
-		r=miro_write_reg(ts,MIRO_REG_POWER_MODE,0);
-		if(r)dev_warn(ts->dev,"clear POWER_MODE failed: %s",strerror(r));
-		msleep(20);
-	}
+	(void)value;
 	dev_info(ts->dev,"FocalTech FT3683 detected (ID 0x%02x%02x)",id_h,id_l);
 	return 0;
 }
