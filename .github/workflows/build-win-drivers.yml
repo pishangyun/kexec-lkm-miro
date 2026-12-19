@@ -110,6 +110,11 @@ jobs:
           $pattern = "str\(ROOT / 'src/uke_ufs_codec\.c'\),\s*\r?\n\s*'/Fe' \+ str\(test_exe\),"
           $repl = "str(ROOT / 'src/uke_ufs_codec.c'),`n        str(ROOT / 'src/uke_ufs_crypto.c'),`n        str(ROOT / 'src/uke_ufs_scm.c'),`n        str(ROOT / 'src/uke_ufs_ice.c'),`n        str(ROOT / 'src/uke_ufs_handoff.c'),`n        str(ROOT / 'src/uke_ufs_vlun.c'),`n        '/Fe' + str(test_exe),"
           $bt = $bt -replace $pattern, $repl
+          # The ARM64 driver link list is stale too: upstream added vlun/crypto/scm/ice/handoff
+          # modules used by uke_ufs_storport.c. Include every src module (as the Makefile does).
+          $pattern2 = "str\(ROOT / 'src/uke_ufs_storport\.c'\),"
+          $repl2 = "str(ROOT / 'src/uke_ufs_storport.c'),`n        str(ROOT / 'src/uke_ufs_vlun.c'),`n        str(ROOT / 'src/uke_ufs_crypto.c'),`n        str(ROOT / 'src/uke_ufs_cryptoinit.c'),`n        str(ROOT / 'src/uke_ufs_scm.c'),`n        str(ROOT / 'src/uke_ufs_ice.c'),`n        str(ROOT / 'src/uke_ufs_handoff.c'),`n        str(ROOT / 'src/uke_ufs_smc.c'),"
+          $bt = $bt -replace $pattern2, $repl2
           Set-Content $bp $bt -Encoding utf8
           Push-Location winufs-src
           python scripts/build.py 2>&1 | Tee-Object -FilePath "$env:GITHUB_WORKSPACE\winufs-build.log"
