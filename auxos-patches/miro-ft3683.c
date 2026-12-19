@@ -423,7 +423,8 @@ static int miro_probe(spi_device*spi,const spi_device_id*id){
 	if(!ts)return ENOMEM;
 	ts->spi=spi;
 	ts->dev=&ts->devnode;
-	ts->dev->id="miro-ft3683-touchscreen";
+	strncpy(ts->dev->id,"miro-ft3683-touchscreen",sizeof(ts->dev->id)-1);
+	ts->dev->id[sizeof(ts->dev->id)-1]=0;
 	ts->dev->parent=spi->controller->dev;
 	ts->dev->of=spi->of_node;
 	ts->dev->status=DEVICE_STARTED;
