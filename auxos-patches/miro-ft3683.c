@@ -7,8 +7,9 @@
  * follows PhorusYu/SunUEFI-miro tools/patches/miro-touch-ft3683-spi.patch,
  * the Linux FT3683 driver verified with ten simultaneous contacts on miro.
  *
- * AuxiliaryOS has no usable GENI SPI path for this board yet, so the driver
- * binds directly to the DT node as a generic driver and polls the controller.
+ * AuxiliaryOS' GENI SPI controller enumerates the DT child as a spi_device;
+ * this driver binds through that path but drives the pins itself (bit-banged)
+ * and polls the controller from a kernel task.
  */
 #define TAG "miro-touch"
 #include<defines.h>
@@ -30,6 +31,7 @@
 #include<kernel/power/regulator.h>
 #include<kernel/task/task.h>
 #include<kernel/time/timer.h>
+#include<kernel/connections/spi.h>
 #include<kernel/interaction/input/input.h>
 
 #define MIRO_TLMM_PHYS        0x0F100000ULL
@@ -65,7 +67,9 @@
 #define MIRO_EV_CONTACT       2U
 
 typedef struct miro_touch{
+	device devnode;
 	device*dev;
+	spi_device*spi;
 	uint8_t*mmio;
 	regulator*iovdd;
 	bool iovdd_enabled;
@@ -410,17 +414,27 @@ static int miro_hw_init(miro_touch*ts){
 	return 0;
 }
 
-static int miro_probe(device*dev){
+static int miro_probe(spi_device*spi,const spi_device_id*id){
 	miro_touch*ts;
 	int r,cleanup;
-	if(!dev||!dev->data)return EINVAL;
-	ts=dev->data;
-	ts->dev=dev;
-	dev_info(dev,"Miro FocalTech touch probe");
+	(void)id;
+	if(!spi||!spi->controller||!spi->controller->dev||spi->data)return EINVAL;
+	ts=zalloc(sizeof(*ts));
+	if(!ts)return ENOMEM;
+	ts->spi=spi;
+	ts->dev=&ts->devnode;
+	ts->dev->id="miro-ft3683-touchscreen";
+	ts->dev->parent=spi->controller->dev;
+	ts->dev->of=spi->of_node;
+	ts->dev->status=DEVICE_STARTED;
+	spi->data=ts;
+	dev_info(ts->dev,"Miro FocalTech touch probe (bound as SPI device %s)",spi->name);
 	ts->mmio=vmap_phys(MIRO_TLMM_PHYS,MIRO_TLMM_SIZE,MEM_MMIO,(memory_map_flags){.num=MEM_FLAG_RW});
 	if(!ts->mmio){
 		r=errno?:ENOMEM;
-		dev_warn(dev,"vmap TLMM failed: %s",strerror(r));
+		dev_warn(ts->dev,"vmap TLMM failed: %s",strerror(r));
+		spi->data=NULL;
+		free(ts);
 		return r;
 	}
 	ts->mmio_mapped=true;
@@ -430,7 +444,7 @@ static int miro_probe(device*dev){
 	memzero(&ts->input,sizeof(ts->input));
 	ts->input.name="FocalTech FT3683 Touchscreen";
 	ts->input.phys="input/ts";
-	ts->input.dev=dev;
+	ts->input.dev=ts->dev;
 	ts->input.id.bustype=BUS_SPI;
 	ts->input.kind=INPUT_DEVICE_TOUCHSCREEN;
 	if((r=input_set_abs_params(&ts->input,ABS_MT_POSITION_X,0,(int)MIRO_MAX_X,0,0,0))!=0)goto fail;
@@ -443,36 +457,43 @@ static int miro_probe(device*dev){
 	if(!ts->worker){r=errno?:ENOMEM;goto fail;}
 	if((r=task_start(ts->worker))!=0)goto fail;
 	ts->worker_started=true;
-	dev_info(dev,"FocalTech FT3683 touchscreen registered: 1440x3200, 10 contacts, polling");
+	dev_info(ts->dev,"FocalTech FT3683 touchscreen registered: 1440x3200, 10 contacts, polling");
 	return 0;
 fail:
-	dev_warn(dev,"miro touch probe failed: %s",strerror(r));
+	dev_warn(ts->dev,"miro touch probe failed: %s",strerror(r));
 	cleanup=miro_cleanup(ts);
-	if(cleanup){
-		dev->remove_pending=true;
-		return cleanup;
-	}
+	if(!cleanup)free(ts);
+	spi->data=NULL;
+	return cleanup?:r;
+}
+
+static int miro_remove(spi_device*spi){
+	miro_touch*ts=spi?spi->data:NULL;
+	int r;
+	if(!ts)return 0;
+	r=miro_cleanup(ts);
+	spi->data=NULL;
+	if(!r)free(ts);
 	return r;
 }
 
-static int miro_remove(device*dev){
-	miro_touch*ts=dev?dev->data:NULL;
-	if(!ts)return 0;
-	return miro_cleanup(ts);
-}
-
-static of_match miro_touch_matches[]={
-	{"focal,touch-spi",NULL},
-	{NULL,NULL},
+static const spi_device_id miro_ids[]={{.name="focaltech_ts"},{}};
+static const of_match miro_matches[]={
+	{.compatible="focal,touch-spi"},
+	{},
 };
 
-static driver miro_touch_driver={
-	.id="miro-ft3683-touch",
-	.name="Miro FocalTech FT3683 SPI touchscreen",
-	.type=DRIVER_GENERIC,
-	.data_size=sizeof(miro_touch),
+static spi_driver miro_spi_driver={
+	.name="miro-ft3683",
+	.id_table=miro_ids,
+	.of_match_table=miro_matches,
 	.probe=miro_probe,
 	.remove=miro_remove,
-	.of=miro_touch_matches,
 };
-REGISTER_DRIVER(miro_touch_driver);
+
+static void miro_touch_init(void){
+	int r=spi_register_driver(&miro_spi_driver);
+	if(r&&r!=EEXIST)log_warn("miro FT3683 driver registration failed: %s",strerror(r));
+}
+KERNEL_CONSTRUCTOR(miro_touch_init);
+INITDATA(miro_touch_driver,INITDATA_SPI_DRIVER,&miro_spi_driver);
