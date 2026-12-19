@@ -71,6 +71,8 @@ jobs:
           Test-Path (Join-Path $w 'wdk\microsoft.windows.wdk.arm64\c\Include\10.0.26100.0\km\ntddk.h')
           Test-Path (Join-Path $w 'wdk\microsoft.windows.wdk.x64\c\tools\10.0.26100.0\x64\infverif.exe')
           Test-Path (Join-Path $w 'wdk\microsoft.windows.wdk.x64\c\bin\10.0.26100.0\x86\Inf2Cat.exe')
+          # robocopy sets LASTEXITCODE to 1 on success; clear it so the step ends 0
+          $global:LASTEXITCODE = 0
 
       - name: Find an MSVC toolset with ARM64 cross compiler
         shell: pwsh
@@ -112,39 +114,17 @@ jobs:
           pwsh -NoProfile -File "$env:GITHUB_WORKSPACE\ci\build-f2fsvd.ps1" -Root "$env:GITHUB_WORKSPACE\winf2fs-src" -Out "$env:GITHUB_WORKSPACE\out-f2fsvd" 2>&1 | Tee-Object -FilePath "$env:GITHUB_WORKSPACE\f2fsvd-build.log"
           if ($LASTEXITCODE) { throw "f2fsvd build failed rc=$LASTEXITCODE" }
 
-      - name: Collect artifacts and write facts
-        if: always()
-        shell: pwsh
-        run: |
-          $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
-          New-Item -ItemType Directory -Force $dist | Out-Null
-          if (Test-Path winufs-src\out\pkg) { Copy-Item winufs-src\out\pkg "$dist\winufs-pkg" -Recurse -Force }
-          if (Test-Path winufs-src\out\build-manifest.json) { Copy-Item winufs-src\out\build-manifest.json "$dist\winufs-build-manifest.json" -Force }
-          if (Test-Path winufs-src\out\x64) { Copy-Item winufs-src\out\x64\test.log "$dist\winufs-test.log" -Force -ErrorAction SilentlyContinue }
-          if (Test-Path out-f2fsvd\f2fsvd.sys) { Copy-Item out-f2fsvd\f2fsvd.sys "$dist\f2fsvd.sys" -Force }
-          if (Test-Path out-f2fsvd\f2fsvd.pdb) { Copy-Item out-f2fsvd\f2fsvd.pdb "$dist\f2fsvd.pdb" -Force }
-          @"
-          winufs=$(git -C winufs-src rev-parse HEAD 2>$null)
-          winf2fs=$(git -C winf2fs-src rev-parse HEAD 2>$null)
-          SDK=10.0.26100.0
-          WDK=nupkg 10.0.26100.6584 (arm64 + x64)
-          built_at=$(Get-Date -Format o)
-          "@ | Out-File "$dist\BUILD-INFO.txt" -Encoding utf8
-          Get-ChildItem $dist -Recurse -File | ForEach-Object {
-            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "{0}  {1}" -f $h, $_.FullName.Substring($dist.Length + 1)
-          } | Out-File "$dist\SHA256SUMS.txt" -Encoding utf8
-          Get-Content "$dist\SHA256SUMS.txt"
-          if (Test-Path "$dist\winufs-pkg\winufs.sys") {
-            & "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe" verify /v /pa "$dist\winufs-pkg\winufs.sys" 2>&1 | Select-Object -First 5
-          }
-          exit 0
-
       - name: Upload Windows driver artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: miro-win-drivers-${{ github.run_number }}
-          path: dist/
+          path: |
+            winufs-src/out/pkg/**
+            winufs-src/out/build-manifest.json
+            winufs-src/out/x64/test.log
+            out-f2fsvd/f2fsvd.sys
+            out-f2fsvd/f2fsvd.pdb
           if-no-files-found: warn
           retention-days: 90
 
@@ -176,7 +156,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu file
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross file
           git clone --depth 1 https://github.com/lateautumn233/winufs.git winufs-src
           mkdir -p dist
           aarch64-linux-gnu-gcc -O2 -static -o dist/vhdxput winufs-src/scripts/warsaw/vhdxput.c
