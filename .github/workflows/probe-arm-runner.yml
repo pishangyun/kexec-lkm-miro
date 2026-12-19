@@ -1,0 +1,20 @@
+name: Probe windows-11-arm runner
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: windows-11-arm
+    steps:
+      - name: Probe ARM64 runner environment
+        shell: pwsh
+        run: |
+          [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
+          $PSVersionTable.PSVersion.ToString()
+          Get-Command New-VHD, Mount-DiskImage, Dismount-DiskImage, Initialize-Disk, New-Partition, Format-Volume, dism.exe, bcdboot.exe, bcdedit.exe, signtool.exe -ErrorAction SilentlyContinue | Select-Object Name, Source | Format-Table -AutoSize
+          Import-Module Hyper-V -ErrorAction SilentlyContinue
+          Get-Command New-VHD -ErrorAction SilentlyContinue | Format-List Name, Source
+          Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+          exit 0
