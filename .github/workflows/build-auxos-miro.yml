@@ -165,12 +165,31 @@ jobs:
           fi
           echo "auxos_build_commit=$(git rev-parse HEAD)" | tee -a "$GITHUB_WORKSPACE/auxos-facts.txt"
 
+      - name: Add miro FT3683 touch driver and ADB key
+        shell: bash
+        run: |
+          set -euo pipefail
+          AUX=kexec/src/AuxiliaryOS
+          TOUCH="$AUX/kernel/drivers/interaction/input/touchscreen"
+          cp auxos-patches/miro-ft3683.c "$TOUCH/miro-ft3683.c"
+          if ! grep -q 'miro-ft3683.c.o' "$TOUCH/Makefile"; then
+            printf '%s\n' 'target-kernel-drivers-interaction-input-touchscreen += $(O)/kernel/drivers/interaction/input/touchscreen/miro-ft3683.c.o' >> "$TOUCH/Makefile"
+          fi
+          test -s auxos-patches/adbkey.pub
+          {
+            echo "miro_touch_driver=miro-ft3683.c (bit-banged TLMM SPI, FT3683 10-point)"
+            echo "miro_touch_driver_sha256=$(sha256sum "$TOUCH/miro-ft3683.c" | awk '{print $1}')"
+            echo "adb_key_embedded=sha256:$(sha256sum auxos-patches/adbkey.pub | awk '{print $1}')"
+          } | tee -a "$GITHUB_WORKSPACE/auxos-facts.txt"
+          git -C "$AUX" status --short
+
       - name: Build AuxiliaryOS (sm8750_defconfig + warsaw-kexec_defconfig, GCC, LTO=0)
         shell: bash
         env:
           CROSS_COMPILE: ${{ runner.temp }}/aarch64-linux-gnu/aarch64-linux-gnu-
           HOSTCC: gcc-14
           HOSTCXX: g++-14
+          ADB_KEYS: ${{ github.workspace }}/auxos-patches/adbkey.pub
         run: |
           set -eo pipefail
           SRC="$GITHUB_WORKSPACE/kexec/src/AuxiliaryOS"
