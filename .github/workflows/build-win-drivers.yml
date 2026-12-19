@@ -97,30 +97,15 @@ jobs:
           "UKE_MSVC_DIR=$msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           & (Join-Path $msvc 'bin\Hostx64\arm64\cl.exe') 2>&1 | Select-Object -First 2
 
-      - name: Build winufs package (MSVC, unit tests + ARM64 driver + InfVerif/Inf2Cat)
+      - name: Build winufs.sys (clang driver + lld-link, WDK 10.0.26100)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          # MSVC 14.52 adds C4310/C4996 warnings that the upstream /WX turns into errors;
-          # they are test-code warnings only. Downgrade those two to non-fatal.
-          $bp = 'winufs-src\scripts\build.py'
-          $bt = (Get-Content $bp -Raw).Replace("'/W4', '/WX', '/O2',", "'/W4', '/wd4310', '/wd4996', '/O2',")
-          # build.py's host-test link list was left stale upstream: add the modules the test
-          # references (same list as the repo Makefile test target).
-          $pattern = "str\(ROOT / 'src/uke_ufs_codec\.c'\),\s*\r?\n\s*'/Fe' \+ str\(test_exe\),"
-          $repl = "str(ROOT / 'src/uke_ufs_codec.c'),`n        str(ROOT / 'src/uke_ufs_crypto.c'),`n        str(ROOT / 'src/uke_ufs_scm.c'),`n        str(ROOT / 'src/uke_ufs_ice.c'),`n        str(ROOT / 'src/uke_ufs_handoff.c'),`n        str(ROOT / 'src/uke_ufs_vlun.c'),`n        '/Fe' + str(test_exe),"
-          $bt = $bt -replace $pattern, $repl
-          # The ARM64 driver link list is stale too: upstream added vlun/crypto/scm/ice/handoff
-          # modules used by uke_ufs_storport.c. Include every src module (as the Makefile does).
-          $pattern2 = "str\(ROOT / 'src/uke_ufs_storport\.c'\),"
-          $repl2 = "str(ROOT / 'src/uke_ufs_storport.c'),`n        str(ROOT / 'src/uke_ufs_vlun.c'),`n        str(ROOT / 'src/uke_ufs_crypto.c'),`n        str(ROOT / 'src/uke_ufs_cryptoinit.c'),`n        str(ROOT / 'src/uke_ufs_scm.c'),`n        str(ROOT / 'src/uke_ufs_ice.c'),`n        str(ROOT / 'src/uke_ufs_handoff.c'),"
-          $bt = $bt -replace $pattern2, $repl2
-          Set-Content $bp $bt -Encoding utf8
-          Push-Location winufs-src
-          python scripts/build.py 2>&1 | Tee-Object -FilePath "$env:GITHUB_WORKSPACE\winufs-build.log"
-          $rc = $LASTEXITCODE
-          Pop-Location
-          if ($rc) { throw "winufs build failed rc=$rc" }
+          # Upstream's MSVC build.py file lists are stale and its MSVC path cannot compile the
+          # GNU-register-asm SMC conduit in uke_ufs_smc.c. Use the clang-driver path from the
+          # repo Makefile instead (all src/*.c, -isystem WDK km/shared/km/crt, storport.lib).
+          pwsh -NoProfile -File "$env:GITHUB_WORKSPACE\ci\build-winufs.ps1" -Root "$env:GITHUB_WORKSPACE\winufs-src" -Out "$env:GITHUB_WORKSPACE\out-winufs" 2>&1 | Tee-Object -FilePath "$env:GITHUB_WORKSPACE\winufs-build.log"
+          if ($LASTEXITCODE) { throw "winufs build failed rc=$LASTEXITCODE" }
 
       - name: Build f2fsvd.sys (clang-cl + lld-link, WDK 10.0.26100)
         if: always()
@@ -136,9 +121,9 @@ jobs:
         with:
           name: miro-win-drivers-${{ github.run_number }}
           path: |
-            winufs-src/out/pkg/**
-            winufs-src/out/build-manifest.json
-            winufs-src/out/x64/test.log
+            out-winufs/winufs.sys
+            out-winufs/winufs_unsigned.sys
+            out-winufs/winufs.inf
             out-f2fsvd/f2fsvd.sys
             out-f2fsvd/f2fsvd.pdb
           if-no-files-found: warn
