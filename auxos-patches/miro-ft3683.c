@@ -110,7 +110,7 @@ static inline void miro_pin_drive(miro_touch*ts,unsigned pin,bool high){
 	miro_write_reg32(ts,pin,4U,high?2U:0U);
 }
 
-static void miro_delay_ns(uint32_t ns){
+static void __attribute__((unused)) miro_delay_ns(uint32_t ns){
 	uint64_t freq=timer_read_freq(),ticks,start;
 	if(!freq){
 		for(volatile uint32_t i=0;i<ns/50U;i++);
@@ -122,7 +122,7 @@ static void miro_delay_ns(uint32_t ns){
 	while(timer_read_tick()-start<ticks)__asm__ volatile("":::"memory");
 }
 
-static inline void miro_delay_us(uint32_t us){
+static inline void __attribute__((unused)) miro_delay_us(uint32_t us){
 	miro_delay_ns(us*1000U);
 }
 
@@ -132,18 +132,12 @@ static uint32_t miro_gpio_mux(uint32_t orig,bool output,uint32_t pull){
 	return value;
 }
 
-static uint8_t miro_spi_byte(miro_touch*ts,uint8_t tx){
-	uint8_t rx=0;
-	for(unsigned i=0;i<8U;i++){
-		miro_pin_drive(ts,MIRO_PIN_MOSI,(tx&0x80U)!=0);
-		tx<<=1;
-		miro_delay_ns(500);
-		miro_pin_drive(ts,MIRO_PIN_CLK,true);
-		rx=(uint8_t)((rx<<1)|(miro_read_reg32(ts,MIRO_PIN_MISO,4U)&1U));
-		miro_delay_ns(500);
-		miro_pin_drive(ts,MIRO_PIN_CLK,false);
-	}
-	return rx;
+static int miro_hw_xfer(miro_touch*ts,uint8_t*tx,uint8_t*rx,size_t len){
+	spi_transfer xfer={
+		.tx_buf=tx,.rx_buf=rx,.len=len,
+		.bits_per_word=8,.speed_hz=10000000,
+	};
+	return spi_sync_transfer(ts->spi,&xfer,1);
 }
 
 static uint16_t miro_crc16(const uint8_t*data,size_t length){
@@ -158,62 +152,62 @@ static uint16_t miro_crc16(const uint8_t*data,size_t length){
 	return crc;
 }
 
-/* Read FT3683 register: 7-byte header (addr, 0xA0, lenhi, lenlo, 3 dummy), data, CRC16. */
+/* Hardware SPI read, same framing as the Linux focaltech_ft3683_spi driver. */
 static int miro_read(miro_touch*ts,uint8_t addr,uint8_t*out,unsigned length){
-	uint8_t rx[4];
-	uint8_t crc_lo,crc_hi;
+	uint8_t tx[MIRO_HDR_LEN+MIRO_PKT_SIZE+MIRO_CRC_LEN];
+	uint8_t rx[MIRO_HDR_LEN+MIRO_PKT_SIZE+MIRO_CRC_LEN];
+	size_t total=MIRO_HDR_LEN+length+MIRO_CRC_LEN;
 	uint16_t expected,actual;
+	int ret;
 	if(!out||!length||length>MIRO_PKT_SIZE)return EINVAL;
 	for(unsigned attempt=0;attempt<3U;attempt++){
-		miro_pin_drive(ts,MIRO_PIN_CS,false);
-		miro_delay_us(2);
-		rx[0]=miro_spi_byte(ts,addr);
-		rx[1]=miro_spi_byte(ts,0xA0);
-		rx[2]=miro_spi_byte(ts,(uint8_t)(length>>8));
-		rx[3]=miro_spi_byte(ts,(uint8_t)(length&0xFFU));
-		memcpy(ts->last_rx,rx,sizeof(rx));
-		miro_spi_byte(ts,0);
-		miro_spi_byte(ts,0);
-		miro_spi_byte(ts,0);
-		for(unsigned i=0;i<length;i++)out[i]=miro_spi_byte(ts,0);
-		crc_lo=miro_spi_byte(ts,0);
-		crc_hi=miro_spi_byte(ts,0);
-		miro_delay_us(2);
-		miro_pin_drive(ts,MIRO_PIN_CS,true);
-		miro_delay_us(10);
+		memzero(tx,sizeof(tx));
+		memzero(rx,sizeof(rx));
+		tx[0]=addr;
+		tx[1]=0xA0;
+		tx[2]=(uint8_t)(length>>8);
+		tx[3]=(uint8_t)(length&0xFFU);
+		ret=miro_hw_xfer(ts,tx,rx,total);
 		ts->transfers++;
+		memcpy(ts->last_rx,rx,4U);
+		if(ret){
+			if(attempt==0U)dev_warn(ts->dev,"spi transfer failed: %s",strerror(ret));
+			msleep(1);
+			continue;
+		}
 		if((rx[3]&0xA0U)!=0){
 			ts->nack_errs++;
-		}else{
-			expected=miro_crc16(out,length);
-			actual=(uint16_t)crc_lo|((uint16_t)crc_hi<<8);
-			if(expected==actual)return 0;
-			ts->crc_errs++;
+			msleep(1);
+			continue;
 		}
-		miro_delay_us(1000);
+		expected=miro_crc16(&rx[MIRO_HDR_LEN],length);
+		actual=(uint16_t)rx[MIRO_HDR_LEN+length]|((uint16_t)rx[MIRO_HDR_LEN+length+1U]<<8);
+		if(expected==actual){
+			memcpy(out,&rx[MIRO_HDR_LEN],length);
+			return 0;
+		}
+		ts->crc_errs++;
+		msleep(1);
 	}
 	return EIO;
 }
 
 static int miro_write_reg(miro_touch*ts,uint8_t addr,uint8_t value){
+	uint8_t tx[8],rx[8];
+	int ret;
 	for(unsigned attempt=0;attempt<3U;attempt++){
-		uint8_t ack;
-		miro_pin_drive(ts,MIRO_PIN_CS,false);
-		miro_delay_us(2);
-		miro_spi_byte(ts,addr);
-		miro_spi_byte(ts,0);
-		miro_spi_byte(ts,0);
-		ack=miro_spi_byte(ts,1);
-		miro_spi_byte(ts,0);
-		miro_spi_byte(ts,0);
-		miro_spi_byte(ts,0);
-		miro_spi_byte(ts,value);
-		miro_delay_us(2);
-		miro_pin_drive(ts,MIRO_PIN_CS,true);
-		miro_delay_us(10);
+		memzero(tx,sizeof(tx));
+		memzero(rx,sizeof(rx));
+		tx[0]=addr;
+		tx[1]=0;
+		tx[2]=0;
+		tx[3]=1;
+		tx[7]=value;
+		ret=miro_hw_xfer(ts,tx,rx,sizeof(tx));
 		ts->transfers++;
-		if((ack&0xA0U)==0)return 0;
-		miro_delay_us(1000);
+		if(!ret&&(rx[3]&0xA0U)==0)return 0;
+		if(ret&&attempt==0U)dev_warn(ts->dev,"spi write transfer failed: %s",strerror(ret));
+		msleep(1);
 	}
 	return EIO;
 }
@@ -358,6 +352,7 @@ static void miro_restore_regs(miro_touch*ts){
 	miro_pin_drive(ts,MIRO_PIN_CS,true);
 	miro_pin_drive(ts,MIRO_PIN_CLK,false);
 	for(unsigned i=0;i<ARRAY_SIZE(miro_pins);i++){
+		if(i<4U)continue; /* pins 40-43 belong to the GENI controller */
 		miro_write_reg32(ts,miro_pins[i],4U,ts->saved_io[i]);
 		miro_write_reg32(ts,miro_pins[i],0U,ts->saved_ctl[i]);
 	}
@@ -449,20 +444,11 @@ static int miro_hw_init(miro_touch*ts){
 	miro_write_reg32(ts,MIRO_PIN_RESET,0U,miro_gpio_mux(ts->saved_ctl[5],true,0));
 	miro_pin_drive(ts,MIRO_PIN_RESET,false);
 
-	/* SPI pins as TLMM function 2 GPIOs (MISO input, the rest outputs). */
-	miro_write_reg32(ts,MIRO_PIN_MISO,0U,miro_gpio_mux(ts->saved_ctl[0],false,0));
-	miro_write_reg32(ts,MIRO_PIN_MOSI,0U,miro_gpio_mux(ts->saved_ctl[1],true,0));
-	miro_write_reg32(ts,MIRO_PIN_CLK,0U,miro_gpio_mux(ts->saved_ctl[2],true,0));
-	miro_write_reg32(ts,MIRO_PIN_CS,0U,miro_gpio_mux(ts->saved_ctl[3],true,0));
-	miro_pin_drive(ts,MIRO_PIN_CS,true);
-	miro_pin_drive(ts,MIRO_PIN_CLK,false);
-	miro_pin_drive(ts,MIRO_PIN_MOSI,false);
+	/* SPI pins 40-43 stay owned by the GENI SPI controller. */
 	msleep(10);
 	miro_pin_drive(ts,MIRO_PIN_RESET,true);
 	msleep(200);
-	dev_info(ts->dev,"muxed TLMM ctl: %08x %08x %08x %08x",
-		miro_read_reg32(ts,MIRO_PIN_MISO,0U),miro_read_reg32(ts,MIRO_PIN_MOSI,0U),
-		miro_read_reg32(ts,MIRO_PIN_CLK,0U),miro_read_reg32(ts,MIRO_PIN_CS,0U));
+	dev_info(ts->dev,"hardware SPI transfer path, reset released");
 
 	for(unsigned retry=0;retry<5U;retry++){
 		r=miro_read_reg(ts,MIRO_REG_CHIP_ID_H,&id_h);
@@ -527,6 +513,17 @@ static int miro_probe(spi_device*spi,const spi_device_id*id){
 	ts->dev->of=spi->of_node;
 	ts->dev->status=DEVICE_STARTED;
 	spi->data=ts;
+	spi->mode=SPI_MODE_0;
+	spi->bits_per_word=8;
+	if(!spi->max_speed_hz)spi->max_speed_hz=10000000;
+	r=spi_setup(spi);
+	if(r){
+		dev_warn(ts->dev,"spi_setup failed: %s",strerror(r));
+		spi->data=NULL;
+		free(ts);
+		return r;
+	}
+	dev_info(ts->dev,"spi_setup ok: mode=%u bits=%u speed=%u",spi->mode,spi->bits_per_word,spi->max_speed_hz);
 	dev_info(ts->dev,"Miro FocalTech touch probe (bound as SPI device %s)",spi->name);
 	ts->mmio=vmap_phys(MIRO_TLMM_PHYS,MIRO_TLMM_SIZE,MEM_MMIO,(memory_map_flags){.num=MEM_FLAG_RW});
 	if(!ts->mmio){
