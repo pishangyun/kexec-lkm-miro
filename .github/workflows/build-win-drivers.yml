@@ -104,7 +104,13 @@ jobs:
           # MSVC 14.52 adds C4310/C4996 warnings that the upstream /WX turns into errors;
           # they are test-code warnings only. Downgrade those two to non-fatal.
           $bp = 'winufs-src\scripts\build.py'
-          (Get-Content $bp -Raw).Replace("'/W4', '/WX', '/O2',", "'/W4', '/wd4310', '/wd4996', '/O2',") | Set-Content $bp -Encoding utf8
+          $bt = (Get-Content $bp -Raw).Replace("'/W4', '/WX', '/O2',", "'/W4', '/wd4310', '/wd4996', '/O2',")
+          # build.py's host-test link list was left stale upstream: add the modules the test
+          # references (same list as the repo Makefile test target).
+          $pattern = "str\(ROOT / 'src/uke_ufs_codec\.c'\),\s*\r?\n\s*'/Fe' \+ str\(test_exe\),"
+          $repl = "str(ROOT / 'src/uke_ufs_codec.c'),`n        str(ROOT / 'src/uke_ufs_crypto.c'),`n        str(ROOT / 'src/uke_ufs_scm.c'),`n        str(ROOT / 'src/uke_ufs_ice.c'),`n        str(ROOT / 'src/uke_ufs_handoff.c'),`n        str(ROOT / 'src/uke_ufs_vlun.c'),`n        '/Fe' + str(test_exe),"
+          $bt = $bt -replace $pattern, $repl
+          Set-Content $bp $bt -Encoding utf8
           Push-Location winufs-src
           python scripts/build.py 2>&1 | Tee-Object -FilePath "$env:GITHUB_WORKSPACE\winufs-build.log"
           $rc = $LASTEXITCODE
