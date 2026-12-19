@@ -84,6 +84,7 @@ typedef struct miro_touch{
 	bool stopping;
 	uint32_t frames, events, bad, transfers;
 	uint8_t last_pkt[4];
+	uint8_t last_rx[4];
 	uint16_t active_mask;
 }miro_touch;
 
@@ -169,6 +170,7 @@ static int miro_read(miro_touch*ts,uint8_t addr,uint8_t*out,unsigned length){
 		rx[1]=miro_spi_byte(ts,0xA0);
 		rx[2]=miro_spi_byte(ts,(uint8_t)(length>>8));
 		rx[3]=miro_spi_byte(ts,(uint8_t)(length&0xFFU));
+		memcpy(ts->last_rx,rx,sizeof(rx));
 		miro_spi_byte(ts,0);
 		miro_spi_byte(ts,0);
 		miro_spi_byte(ts,0);
@@ -372,14 +374,18 @@ static int miro_hw_init(miro_touch*ts){
 	}else dev_warn(ts->dev,"iovdd regulator unavailable: %s (continuing)",strerror(errno));
 	msleep(5);
 
-	/* AVDD (fixed touch rail, active high on GPIO 114) and reset (GPIO 161). */
+	dev_info(ts->dev,"saved TLMM ctl: %08x %08x %08x %08x %08x %08x %08x",
+		ts->saved_ctl[0],ts->saved_ctl[1],ts->saved_ctl[2],ts->saved_ctl[3],
+		ts->saved_ctl[4],ts->saved_ctl[5],ts->saved_ctl[6]);
+
+	/* AVDD (fixed touch rail, active high on GPIO 114). */
 	miro_write_reg32(ts,MIRO_PIN_AVDD,0U,miro_gpio_mux(ts->saved_ctl[4],true,0));
 	miro_pin_drive(ts,MIRO_PIN_AVDD,true);
-	miro_write_reg32(ts,MIRO_PIN_RESET,0U,miro_gpio_mux(ts->saved_ctl[5],true,0));
-	miro_pin_drive(ts,MIRO_PIN_RESET,true);
 	msleep(10);
+
+	/* Reset is active low: hold it low, mux the SPI pins, then release it. */
+	miro_write_reg32(ts,MIRO_PIN_RESET,0U,miro_gpio_mux(ts->saved_ctl[5],true,0));
 	miro_pin_drive(ts,MIRO_PIN_RESET,false);
-	msleep(200);
 
 	/* SPI pins as TLMM function 2 GPIOs (MISO input, the rest outputs). */
 	miro_write_reg32(ts,MIRO_PIN_MISO,0U,miro_gpio_mux(ts->saved_ctl[0],false,0));
@@ -389,7 +395,12 @@ static int miro_hw_init(miro_touch*ts){
 	miro_pin_drive(ts,MIRO_PIN_CS,true);
 	miro_pin_drive(ts,MIRO_PIN_CLK,false);
 	miro_pin_drive(ts,MIRO_PIN_MOSI,false);
-	miro_delay_us(10);
+	msleep(10);
+	miro_pin_drive(ts,MIRO_PIN_RESET,true);
+	msleep(200);
+	dev_info(ts->dev,"muxed TLMM ctl: %08x %08x %08x %08x",
+		miro_read_reg32(ts,MIRO_PIN_MISO,0U),miro_read_reg32(ts,MIRO_PIN_MOSI,0U),
+		miro_read_reg32(ts,MIRO_PIN_CLK,0U),miro_read_reg32(ts,MIRO_PIN_CS,0U));
 
 	for(unsigned retry=0;retry<5U;retry++){
 		r=miro_read_reg(ts,MIRO_REG_CHIP_ID_H,&id_h);
@@ -397,7 +408,8 @@ static int miro_hw_init(miro_touch*ts){
 		if(!r&&id_h==MIRO_CHIP_ID_H&&id_l==MIRO_CHIP_ID_L)break;
 		msleep(20);
 	}
-	dev_info(ts->dev,"chip id read: %02x %02x (r=%d, rx3=%02x)",id_h,id_l,r,ts->last_pkt[3]);
+	dev_info(ts->dev,"chip id read: %02x %02x (r=%d, hdr=%02x %02x %02x %02x)",
+		id_h,id_l,r,ts->last_rx[0],ts->last_rx[1],ts->last_rx[2],ts->last_rx[3]);
 	if(r||id_h!=MIRO_CHIP_ID_H||id_l!=MIRO_CHIP_ID_L)return r?r:ENODEV;
 
 	if(!miro_read_reg(ts,MIRO_REG_INT_ACK,&value)&&value!=0){
