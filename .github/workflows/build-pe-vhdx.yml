@@ -88,12 +88,41 @@ jobs:
           & $sig verify /pa /v signed\winufs.sys | Select-Object -First 5
           Get-ChildItem signed | Select-Object Name, Length
 
+      - name: Mount WinPE WIM, add winufs driver, unmount
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wim = Join-Path $PWD 'build-pe.wim'
+          Copy-Item 'inputs\CNBYDJPE-V1.4.wim' $wim -Force
+          $mnt = Join-Path $PWD 'mnt'
+          New-Item -ItemType Directory -Force $mnt | Out-Null
+          & dism.exe /English /Mount-Image "/ImageFile:$wim" /Index:1 "/MountDir:$mnt" /LogPath:"$PWD\dism.log" /LogLevel:3
+          if ($LASTEXITCODE) { throw 'dism mount WIM' }
+          $ok = $false
+          try {
+            & dism.exe /English "/Image:$mnt" /Add-Driver "/Driver:$PWD\signed\winufs.inf" /ForceUnsigned /LogPath:"$PWD\dism.log" /LogLevel:3
+            if ($LASTEXITCODE -eq 0) { $ok = $true } else {
+              Write-Warning "Add-Driver /ForceUnsigned failed rc=$LASTEXITCODE; retrying without it"
+              & dism.exe /English "/Image:$mnt" /Add-Driver "/Driver:$PWD\signed\winufs.inf" /LogPath:"$PWD\dism.log" /LogLevel:3
+              if ($LASTEXITCODE -eq 0) { $ok = $true }
+            }
+          } finally {
+            if ($ok) {
+              & dism.exe /English /Unmount-Image "/MountDir:$mnt" /Commit /LogPath:"$PWD\dism.log" /LogLevel:3
+            } else {
+              & dism.exe /English /Unmount-Image "/MountDir:$mnt" /Discard /LogPath:"$PWD\dism.log" /LogLevel:3
+            }
+          }
+          if (-not $ok) { throw 'dism Add-Driver winufs failed' }
+          Copy-Item "$env:WINDIR\Logs\DISM\dism.log" "$PWD\dism-host.log" -Force -ErrorAction SilentlyContinue
+          "WinPE WIM driver injection OK"
+
       - name: Create 8 GiB fixed 4Kn VHDX with ESP + NTFS PE, apply WinPE WIM and inject drivers
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $vhdx = Join-Path $PWD 'pe.vhdx'
-          $wim = Join-Path $PWD 'inputs\CNBYDJPE-V1.4.wim'
+          $wim = Join-Path $PWD 'build-pe.wim'
           $pkg = Join-Path $PWD 'signed'
           $cer = Join-Path $PWD 'signed\miro-test.cer'
           # create 4Kn fixed VHDX (Hyper-V New-VHD)
@@ -115,10 +144,7 @@ jobs:
             Get-Partition -DiskNumber $disk.Number | Format-Table -AutoSize
             & dism.exe /English /Apply-Image "/ImageFile:$wim" /Index:1 "/ApplyDir:${v}:\"
             if ($LASTEXITCODE) { throw 'dism Apply-Image' }
-            & dism.exe /English "/Image:${v}:\" /Add-Driver "/Driver:$pkg\winufs.inf" /ForceUnsigned
-            if ($LASTEXITCODE) { throw 'dism Add-Driver winufs' }
             Copy-Item "$pkg\f2fsvd.sys" "${v}:\Windows\System32\drivers\f2fsvd.sys" -Force
-            Copy-Item "$pkg\winufs.sys" "${v}:\Windows\System32\drivers\winufs.sys" -Force
             # services + MountedDevices X:
             & reg.exe load HKLM\MiroPeSystem "${v}:\Windows\System32\config\SYSTEM"
             if ($LASTEXITCODE) { throw 'reg load SYSTEM' }
@@ -188,6 +214,8 @@ jobs:
             signed/winufs.cat
             signed/f2fsvd.sys
             signed/miro-test.cer
+            dism.log
+            dism-host.log
           if-no-files-found: warn
           compression-level: 1
           retention-days: 30
