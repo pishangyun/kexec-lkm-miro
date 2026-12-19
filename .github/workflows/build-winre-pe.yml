@@ -1,0 +1,278 @@
+name: Build miro WinRE-based PE VHDX (winufs injected via DISM, 4Kn 8GiB)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vhdx:
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    steps:
+      - name: Check out build repository
+        uses: actions/checkout@v4
+
+      - name: Download inputs from release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force inputs | Out-Null
+          gh release download miro-woa-inputs-1 --repo pishangyun/kexec-lkm-miro --pattern 'winufs.sys' --pattern 'winufs.inf' --pattern 'f2fsvd.sys' --dir inputs --clobber
+          if ($LASTEXITCODE) { throw 'gh release download' }
+          # winre.wim is stored as 32 chunks of 16 MiB in the repo (direct release upload of 529 MB timed out)
+          $parts = Join-Path $PWD 'winre-parts'
+          New-Item -ItemType Directory -Force $parts | Out-Null
+          for ($i = 0; $i -le 31; $i++) {
+            $n = 'winre.wim.part{0:D2}' -f $i
+            curl.exe -sS -L --retry 4 -m 300 -o (Join-Path $parts $n) "https://raw.githubusercontent.com/pishangyun/kexec-lkm-miro/main/ci/assets/winre/$n"
+            if ($LASTEXITCODE) { throw "download $n" }
+          }
+          $outWim = Join-Path $PWD 'inputs\winre.wim'
+          $fs = [IO.File]::Create($outWim)
+          try {
+            foreach ($f in (Get-ChildItem $parts -Filter 'winre.wim.part*' | Sort-Object Name)) {
+              $b = [IO.File]::ReadAllBytes($f.FullName)
+              $fs.Write($b, 0, $b.Length)
+              $b = $null
+            }
+          } finally { $fs.Close() }
+          $h = (Get-FileHash $outWim -Algorithm SHA256).Hash.ToLower()
+          "winre.wim sha256=$h length=$((Get-Item $outWim).Length)"
+          if ($h -ne '7e92af948a3a3a49c2df5878c5c9832e1dc5e80f6e11be7c32e577f5e5668430') { throw 'winre.wim reassembly hash mismatch' }
+          Get-ChildItem inputs | Select-Object Name, Length
+
+      - name: Download Inf2Cat (WDK x64 nupkg) for catalog generation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $z = Join-Path $env:RUNNER_TEMP 'wdkx64.nupkg'
+          curl.exe -sS -L --retry 3 -m 900 -o $z 'https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/10.0.26100.6584/microsoft.windows.wdk.x64.10.0.26100.6584.nupkg'
+          if ($LASTEXITCODE) { throw 'download WDK x64' }
+          $d = Join-Path $env:RUNNER_TEMP 'wdkx64'
+          New-Item -ItemType Directory -Force $d | Out-Null
+          tar.exe -xf $z -C $d
+          if ($LASTEXITCODE) { throw 'extract WDK x64' }
+          $inf2cat = Join-Path $d 'c\bin\10.0.26100.0\x86\Inf2Cat.exe'
+          Test-Path $inf2cat
+          "INF2CAT=$inf2cat" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Sign drivers with a generated test certificate and build winufs catalog
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sigObj = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\arm64\signtool.exe' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $sigObj) { $sigObj = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' | Sort-Object FullName -Descending | Select-Object -First 1 }
+          $sig = $sigObj.FullName
+          if (-not $sig) { throw 'signtool missing' }
+          $pfxpass = 'MiroTest123'
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Miro WoA Test' -KeyUsage DigitalSignature -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(3) -KeyExportPolicy Exportable
+          New-Item -ItemType Directory -Force signed | Out-Null
+          $cer = Join-Path $PWD 'signed\miro-test.cer'
+          $pfx = Join-Path $PWD 'signed\miro-test.pfx'
+          [IO.File]::WriteAllBytes($cer, $cert.RawData)
+          [IO.File]::WriteAllBytes($pfx, $cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $pfxpass))
+          Copy-Item inputs\winufs.sys signed\winufs.sys -Force
+          Copy-Item inputs\winufs.inf signed\winufs.inf -Force
+          Copy-Item inputs\f2fsvd.sys signed\f2fsvd.sys -Force
+          & $sig sign /fd sha256 /f $pfx /p $pfxpass signed\winufs.sys | Select-Object -Last 2
+          if ($LASTEXITCODE) { throw 'sign winufs.sys' }
+          & $sig sign /fd sha256 /f $pfx /p $pfxpass signed\f2fsvd.sys | Select-Object -Last 2
+          if ($LASTEXITCODE) { throw 'sign f2fsvd.sys' }
+          & $env:INF2CAT /driver:"$PWD\signed" /os:10_VB_ARM64 /verbose | Select-Object -Last 8
+          if ($LASTEXITCODE) { throw 'Inf2Cat' }
+          Test-Path signed\winufs.cat
+          & $sig sign /fd sha256 /f $pfx /p $pfxpass signed\winufs.cat | Select-Object -Last 2
+          if ($LASTEXITCODE) { throw 'sign winufs.cat' }
+          Get-ChildItem signed | Select-Object Name, Length
+
+      - name: Prepare WinRE image (DISM Add-Driver winufs, f2fsvd service, trust cert, console startup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wim = Join-Path $PWD 'build-winre-pe.wim'
+          Copy-Item 'inputs\winre.wim' $wim -Force
+          $mnt = Join-Path $PWD 'mnt'
+          New-Item -ItemType Directory -Force $mnt | Out-Null
+          & dism.exe /English /Mount-Image "/ImageFile:$wim" /Index:1 "/MountDir:$mnt" /LogPath:"$PWD\dism.log" /LogLevel:3
+          if ($LASTEXITCODE) { throw 'dism mount winre' }
+          $ok = $false
+          try {
+            & dism.exe /English "/Image:$mnt" /Add-Driver "/Driver:$PWD\signed\winufs.inf" /ForceUnsigned /LogPath:"$PWD\dism.log" /LogLevel:3
+            if ($LASTEXITCODE -eq 0) { $ok = $true } else {
+              Write-Warning "Add-Driver /ForceUnsigned failed rc=$LASTEXITCODE; retrying without it"
+              & dism.exe /English "/Image:$mnt" /Add-Driver "/Driver:$PWD\signed\winufs.inf" /LogPath:"$PWD\dism.log" /LogLevel:3
+              if ($LASTEXITCODE -eq 0) { $ok = $true }
+            }
+            if (-not $ok) { throw 'DISM Add-Driver winufs into WinRE failed' }
+            # verify driver landed in the image driver store
+            Get-ChildItem "$mnt\Windows\System32\DriverStore\FileRepository" -Directory -Filter 'winufs.inf_*' | Select-Object -ExpandProperty FullName
+            Test-Path "$mnt\Windows\System32\drivers\winufs.sys"
+            Copy-Item "$PWD\signed\f2fsvd.sys" "$mnt\Windows\System32\drivers\f2fsvd.sys" -Force
+            # console startup: wpeinit then keep a cmd window open running startnet.cmd
+            $startnet = @'
+@echo off
+setlocal
+set "log=%SystemDrive%\miro-pe.log"
+> "%log%" echo MIRO_PE phase=start
+>> "%log%" echo SystemDrive=%SystemDrive% SystemRoot=%SystemRoot% arch=%PROCESSOR_ARCHITECTURE% date=%DATE% %TIME%
+>> "%log%" echo --- diskpart list disk (before wpeinit)
+(echo list disk) | diskpart >> "%log%" 2>&1
+>> "%log%" echo --- wpeinit
+wpeinit >> "%log%" 2>&1
+>> "%log%" echo --- sc query winufs / f2fsvd / storufs
+sc.exe query winufs >> "%log%" 2>&1
+sc.exe query f2fsvd >> "%log%" 2>&1
+sc.exe query storufs >> "%log%" 2>&1
+>> "%log%" echo --- pnputil connected SCSIAdapter
+pnputil /enum-devices /connected /class SCSIAdapter /services /drivers >> "%log%" 2>&1
+>> "%log%" echo --- diskpart list volume
+(echo list volume) | diskpart >> "%log%" 2>&1
+>> "%log%" echo --- dir X:\ and dir C:\
+dir X:\ >> "%log%" 2>&1
+dir C:\ >> "%log%" 2>&1
+>> "%log%" echo MIRO_PE phase=done
+type "%log%"
+endlocal
+'@
+            $winpeshl = @(
+              '[LaunchApps]',
+              '%SYSTEMROOT%\System32\cmd.exe, /k %SYSTEMROOT%\System32\startnet.cmd'
+            )
+            attrib.exe -R -S -H "$mnt\Windows\System32\winpeshl.ini"
+            attrib.exe -R -S -H "$mnt\Windows\System32\startnet.cmd"
+            Set-Content "$mnt\Windows\System32\startnet.cmd" ($startnet -replace "`r`n", "`r`n") -Encoding Ascii -Force
+            Set-Content "$mnt\Windows\System32\winpeshl.ini" ($winpeshl -join "`r`n") -Encoding Ascii -Force
+            # offline SYSTEM hive: f2fsvd boot service, disable inbox storufs
+            & reg.exe load HKLM\MiroReSystem "$mnt\Windows\System32\config\SYSTEM"
+            if ($LASTEXITCODE) { throw 'reg load SYSTEM (winre)' }
+            try {
+              $sets = & reg.exe query HKLM\MiroReSystem | Select-String '\\ControlSet[0-9]+$' | ForEach-Object { ($_.Line -split '\\')[-1].Trim() }
+              "ControlSets: $($sets -join ', ')"
+              foreach ($cs in $sets) {
+                $base = "HKLM\MiroReSystem\$cs\Services"
+                $storKey = "$base\storufs"
+                & reg.exe query $storKey 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                  & reg.exe add $storKey /v Start /t REG_DWORD /d 4 /f | Out-Null
+                  "disabled storufs in $cs"
+                }
+                $k = "$base\f2fsvd"
+                & reg.exe add $k /v Type /t REG_DWORD /d 1 /f | Out-Null
+                & reg.exe add $k /v Start /t REG_DWORD /d 0 /f | Out-Null
+                & reg.exe add $k /v ErrorControl /t REG_DWORD /d 1 /f | Out-Null
+                & reg.exe add $k /v Group /t REG_SZ /d 'SCSI Class' /f | Out-Null
+                & reg.exe add $k /v ImagePath /t REG_EXPAND_SZ /d 'System32\drivers\f2fsvd.sys' /f | Out-Null
+                & reg.exe add $k /v DisplayName /t REG_SZ /d 'f2fs VHDX boot disk' /f | Out-Null
+                & reg.exe add $k /v VhdxPath /t REG_SZ /d '/vhdx/pe.vhdx' /f | Out-Null
+                & reg.exe add $k /v WinufsOnly /t REG_DWORD /d 1 /f | Out-Null
+              }
+              $sel = (& reg.exe query 'HKLM\MiroReSystem\Select' /v Current | Select-String '0x([0-9a-fA-F]+)' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+              "Select\Current=$sel"
+              & reg.exe query "HKLM\MiroReSystem\$cs\Services\storufs" /v Start 2>$null
+            } finally {
+              [GC]::Collect()
+              & reg.exe unload HKLM\MiroReSystem | Out-Null
+            }
+            # trust our test certificate inside the offline machine stores
+            & reg.exe load HKLM\MiroReSoftware "$mnt\Windows\System32\config\SOFTWARE"
+            if ($LASTEXITCODE) { throw 'reg load SOFTWARE (winre)' }
+            try {
+              $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($cer)
+              $thumb = $cert.Thumbprint
+              foreach ($store in 'Root', 'TrustedPublisher') {
+                $kp = "HKLM:\MiroReSoftware\Microsoft\SystemCertificates\$store\Certificates\$thumb"
+                New-Item -Path $kp -Force | Out-Null
+                New-ItemProperty -Path $kp -Name Blob -PropertyType Binary -Value $cert.RawData -Force | Out-Null
+                New-ItemProperty -Path $kp -Name AutoUpdate -PropertyType DWord -Value 0 -Force | Out-Null
+                "added test cert to $store\$thumb"
+              }
+            } finally {
+              [GC]::Collect()
+              & reg.exe unload HKLM\MiroReSoftware | Out-Null
+            }
+          } finally {
+            if ($ok) {
+              & dism.exe /English /Unmount-Image "/MountDir:$mnt" /Commit /LogPath:"$PWD\dism.log" /LogLevel:3
+            } else {
+              & dism.exe /English /Unmount-Image "/MountDir:$mnt" /Discard /LogPath:"$PWD\dism.log" /LogLevel:3
+            }
+          }
+          if (-not $ok) { throw 'WinRE preparation failed' }
+          Copy-Item "$env:WINDIR\Logs\DISM\dism.log" "$PWD\dism-host.log" -Force -ErrorAction SilentlyContinue
+          "WinRE PE WIM prepared: $((Get-Item $wim).Length) bytes"
+
+      - name: Create 8 GiB fixed 4Kn VHDX, apply prepared WinRE WIM, BCD testsigning
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vhdx = Join-Path $PWD 'pe.vhdx'
+          $wim = Join-Path $PWD 'build-winre-pe.wim'
+          $cer = Join-Path $PWD 'signed\miro-test.cer'
+          if (-not (Get-Command New-VHD -ErrorAction SilentlyContinue)) { throw 'New-VHD cmdlet unavailable' }
+          New-VHD -Path $vhdx -SizeBytes 8GB -Fixed -LogicalSectorSizeBytes 4096 -PhysicalSectorSizeBytes 4096 | Out-Null
+          $disk = Mount-DiskImage -ImagePath $vhdx -PassThru | Get-Disk
+          Start-Sleep -Seconds 3
+          try {
+            Initialize-Disk -Number $disk.Number -PartitionStyle GPT -Confirm:$false
+            $esp = New-Partition -DiskNumber $disk.Number -Size 260MB -GptType '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
+            Format-Volume -Partition $esp -FileSystem FAT32 -NewFileSystemLabel EFI -Confirm:$false -Force | Out-Null
+            $esp | Add-PartitionAccessPath -AssignDriveLetter
+            $sys = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
+            Format-Volume -Partition $sys -FileSystem NTFS -NewFileSystemLabel PE -Confirm:$false -Force | Out-Null
+            $esp = Get-Partition -DiskNumber $disk.Number -PartitionNumber $esp.PartitionNumber
+            $sys = Get-Partition -DiskNumber $disk.Number -PartitionNumber $sys.PartitionNumber
+            $s = $esp.DriveLetter; $v = $sys.DriveLetter
+            "Disk $($disk.Number): ESP=${s}: PE=${v}:"
+            & dism.exe /English /Apply-Image "/ImageFile:$wim" /Index:1 "/ApplyDir:${v}:\"
+            if ($LASTEXITCODE) { throw 'dism Apply-Image winre' }
+            # map the PE NTFS volume to X: at boot
+            & reg.exe load HKLM\MiroReSystem "${v}:\Windows\System32\config\SYSTEM"
+            if ($LASTEXITCODE) { throw 'reg load SYSTEM (vhdx)' }
+            try {
+              $guid = [guid]$sys.Guid
+              $hex = (([Text.Encoding]::ASCII.GetBytes('DMIO:ID:') + $guid.ToByteArray()) | ForEach-Object { $_.ToString('x2') }) -join ''
+              & reg.exe add 'HKLM\MiroReSystem\MountedDevices' /v '\DosDevices\X:' /t REG_BINARY /d $hex /f | Out-Null
+              "MountedDevices X: = $guid"
+            } finally {
+              [GC]::Collect()
+              & reg.exe unload HKLM\MiroReSystem | Out-Null
+            }
+            & bcdboot.exe "${v}:\Windows" /s "${s}:" /f UEFI /offline
+            if ($LASTEXITCODE) { throw 'bcdboot' }
+            $bcd = "${s}:\EFI\Microsoft\Boot\BCD"
+            & bcdedit.exe /store $bcd /set '{default}' testsigning on | Out-Null
+            & bcdedit.exe /store $bcd /set '{default}' nointegritychecks on | Out-Null
+            & bcdedit.exe /store $bcd /set '{default}' detecthal on | Out-Null
+            & bcdedit.exe /store $bcd /timeout 0 | Out-Null
+            & bcdedit.exe /store $bcd /enum all | Select-String -Pattern 'identifier|description|device|path|testsigning|integrity|osdevice' | ForEach-Object { $_.Line }
+            Get-ChildItem -Recurse "${s}:\EFI" -Include bootmgfw.efi,bootaa64.efi | Select-Object FullName, Length | Format-Table -AutoSize
+            Get-ChildItem -Recurse "${v}:\Windows\System32\drivers" -Include winufs.sys, f2fsvd.sys | Select-Object FullName, Length | Format-Table -AutoSize
+            Get-ChildItem -Recurse "${v}:\Windows\System32\DriverStore\FileRepository" -Directory -Filter 'winufs.inf_*' | Select-Object FullName | Format-Table -AutoSize
+            Get-Content "${v}:\Windows\System32\winpeshl.ini"
+          } finally {
+            Dismount-DiskImage -ImagePath $vhdx | Out-Null
+          }
+          Get-Item $vhdx | Select-Object FullName, Length | Format-List
+          Get-FileHash $vhdx -Algorithm SHA256 | Format-List
+
+      - name: Upload pe.vhdx artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: miro-winre-pe-vhdx-${{ github.run_number }}
+          path: |
+            pe.vhdx
+            signed/winufs.sys
+            signed/winufs.inf
+            signed/winufs.cat
+            signed/f2fsvd.sys
+            signed/miro-test.cer
+            dism.log
+            dism-host.log
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 30
