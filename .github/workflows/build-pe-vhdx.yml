@@ -23,6 +23,10 @@ jobs:
           New-Item -ItemType Directory -Force inputs | Out-Null
           gh release download miro-woa-inputs-1 --repo pishangyun/kexec-lkm-miro --pattern 'CNBYDJPE-V1.4.wim' --pattern 'winufs.sys' --pattern 'winufs.inf' --pattern 'f2fsvd.sys' --dir inputs --clobber
           if ($LASTEXITCODE) { throw 'gh release download' }
+          # bootmgfw/boot.stl/fonts removed from the trimmed PE; take them from the full Win11 image
+          curl.exe -sS -L --retry 3 -m 180 -o 'inputs\win11-boot-files.zip' 'https://raw.githubusercontent.com/pishangyun/kexec-lkm-miro/main/ci/assets/win11-boot-files.zip'
+          if ($LASTEXITCODE) { throw 'download boot files zip' }
+          (Get-Item 'inputs\win11-boot-files.zip').Length
           Get-ChildItem inputs | Select-Object Name, Length
 
       - name: Probe virtualization and signing tools
@@ -188,6 +192,10 @@ jobs:
               [GC]::Collect()
               & reg.exe unload HKLM\MiroPeSoftware | Out-Null
             }
+            # CNBYDJ PE was trimmed of Windows\Boot\EFI (bootmgfw/boot.stl), so bcdboot cannot copy boot files by itself.
+            Expand-Archive 'inputs\win11-boot-files.zip' -DestinationPath "$env:TEMP\winboot" -Force
+            if (Test-Path "${v}:\Windows\Boot") { Copy-Item "$env:TEMP\winboot\Boot\*" "${v}:\Windows\Boot" -Recurse -Force } else { Copy-Item "$env:TEMP\winboot\Boot" "${v}:\Windows\Boot" -Recurse -Force }
+            Test-Path "${v}:\Windows\Boot\EFI\bootmgfw.efi"
             # BCD: boot files into ESP, enable test signing
             & bcdboot.exe "${v}:\Windows" /s "${s}:" /f UEFI /offline
             if ($LASTEXITCODE) { throw 'bcdboot' }
