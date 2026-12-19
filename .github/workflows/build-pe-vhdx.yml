@@ -194,8 +194,14 @@ jobs:
             }
             # CNBYDJ PE was trimmed of Windows\Boot\EFI (bootmgfw/boot.stl), so bcdboot cannot copy boot files by itself.
             Expand-Archive 'inputs\win11-boot-files.zip' -DestinationPath "$env:TEMP\winboot" -Force
-            if (Test-Path "${v}:\Windows\Boot") { Copy-Item "$env:TEMP\winboot\Boot\*" "${v}:\Windows\Boot" -Recurse -Force } else { Copy-Item "$env:TEMP\winboot\Boot" "${v}:\Windows\Boot" -Recurse -Force }
-            Test-Path "${v}:\Windows\Boot\EFI\bootmgfw.efi"
+            $dstBoot = "${v}:\Windows\Boot"
+            if (Test-Path $dstBoot) {
+              & icacls.exe $dstBoot /grant '*S-1-5-32-544:(OI)(CI)F' /C /T /Q | Out-Null
+              Copy-Item "$env:TEMP\winboot\Boot\EFI" "$dstBoot\EFI" -Recurse -Force
+            } else {
+              Copy-Item "$env:TEMP\winboot\Boot" $dstBoot -Recurse -Force
+            }
+            Test-Path "$dstBoot\EFI\bootmgfw.efi"
             # BCD: boot files into ESP, enable test signing
             & bcdboot.exe "${v}:\Windows" /s "${s}:" /f UEFI /offline
             if ($LASTEXITCODE) { throw 'bcdboot' }
@@ -215,7 +221,7 @@ jobs:
           Get-FileHash $vhdx -Algorithm SHA256 | Format-List
 
       - name: Upload pe.vhdx artifact
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: miro-pe-vhdx-${{ github.run_number }}
