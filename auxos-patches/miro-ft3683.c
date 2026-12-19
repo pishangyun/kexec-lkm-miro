@@ -83,7 +83,7 @@ typedef struct miro_touch{
 	bool worker_started;
 	bool stopping;
 	uint32_t frames, events, bad, transfers;
-	uint32_t nack_errs, crc_errs;
+	uint32_t nack_errs, crc_errs, edges, short_frames;
 	uint8_t last_pkt[4];
 	uint8_t last_rx[4];
 	uint16_t active_mask;
@@ -290,15 +290,22 @@ static int miro_worker(void*arg){
 	dev_info(ts->dev,"miro-touch polling worker started");
 	while(!__atomic_load_n(&ts->stopping,__ATOMIC_ACQUIRE)){
 		uint32_t io=miro_read_reg32(ts,MIRO_PIN_IRQ,4U);
+		uint32_t irq_status=miro_read_reg32(ts,MIRO_PIN_IRQ,12U);
 		bool asserted=(io&1U)==0U;
+		bool edge=(irq_status&1U)!=0U;
 		bool do_read;
 		if(asserted)asserted_polls++;
-		if(asserted!=was_asserted){
-			dev_info(ts->dev,"irq line %s (io=%#x, poll=%lu)",asserted?"asserted":"released",io,polls);
+		if(edge){
+			ts->edges++;
+			miro_write_reg32(ts,MIRO_PIN_IRQ,12U,0U);
+		}
+		if(asserted!=was_asserted||edge){
+			dev_info(ts->dev,"irq line %s (io=%#x, status=%#x, poll=%lu, edges=%u)",
+				asserted?"asserted":"released",io,irq_status,polls,ts->edges);
 			was_asserted=asserted;
 		}
-		/* Poll on the IRQ level; keep a slow heartbeat read when idle. */
-		do_read=asserted||(polls%20U)==0U;
+		/* Read on level or latched edge; keep a slow heartbeat read when idle. */
+		do_read=asserted||edge||(polls%20U)==0U;
 		if(do_read){
 			int r=miro_read(ts,MIRO_REG_TOUCH_DATA,buf,sizeof(buf));
 			if(!r){
@@ -318,12 +325,14 @@ static int miro_worker(void*arg){
 				if(ts->bad==1U||(ts->bad&(ts->bad-1U))==0U)
 					dev_warn(ts->dev,"touch data read failed: %s (count %u)",strerror(r),ts->bad);
 				/* UEFI's working single-touch path reads 14 bytes from 0x01. */
-				if(asserted){
+				{
 					int r14=miro_read(ts,MIRO_REG_TOUCH_DATA,buf,14U);
 					if(!r14){
-						dev_info(ts->dev,"short touch frame: %02x %02x %02x %02x %02x %02x %02x %02x mode=%u pts=%u",
-							buf[0],buf[1],buf[2],buf[3],buf[4],buf[5],buf[6],buf[7],
-							buf[1]>>4,buf[1]&0x0FU);
+						ts->short_frames++;
+						if(ts->short_frames<=24U)
+							dev_info(ts->dev,"short touch frame: %02x %02x %02x %02x %02x %02x %02x %02x mode=%u pts=%u",
+								buf[0],buf[1],buf[2],buf[3],buf[4],buf[5],buf[6],buf[7],
+								buf[1]>>4,buf[1]&0x0FU);
 						ts->bad=0;
 						miro_process(ts,buf,14U);
 					}
@@ -331,8 +340,8 @@ static int miro_worker(void*arg){
 			}
 		}
 		if(polls%500U==0U&&(!first_stat||polls>0U)){
-			dev_info(ts->dev,"stat poll=%lu asserted=%lu transfers=%u frames=%u events=%u bad=%u nack=%u crc=%u io=%#x rx=%02x %02x %02x %02x",
-				polls,asserted_polls,ts->transfers,ts->frames,ts->events,ts->bad,
+			dev_info(ts->dev,"stat poll=%lu asserted=%lu edges=%u transfers=%u frames=%u short=%u events=%u bad=%u nack=%u crc=%u io=%#x rx=%02x %02x %02x %02x",
+				polls,asserted_polls,ts->edges,ts->transfers,ts->frames,ts->short_frames,ts->events,ts->bad,
 				ts->nack_errs,ts->crc_errs,io,
 				ts->last_rx[0],ts->last_rx[1],ts->last_rx[2],ts->last_rx[3]);
 			first_stat=false;
@@ -420,11 +429,15 @@ static int miro_hw_init(miro_touch*ts){
 		ts->saved_ctl[0],ts->saved_ctl[1],ts->saved_ctl[2],ts->saved_ctl[3],
 		ts->saved_ctl[4],ts->saved_ctl[5],ts->saved_ctl[6]);
 
-	/* IRQ line: input with pull-up (mirrors the UEFI driver's pin setup). */
+	/* IRQ line: input with pull-up and falling-edge raw latch (UEFI driver). */
 	{
 		uint32_t irq_ctl=(ts->saved_ctl[6]&~(0x3CU|BIT(9)))|3U;
+		uint32_t irq_cfg=miro_read_reg32(ts,MIRO_PIN_IRQ,8U);
 		if(irq_ctl&BIT(11))irq_ctl|=BIT(12);
+		miro_write_reg32(ts,MIRO_PIN_IRQ,8U,irq_cfg&~(BIT(0)|BIT(7)));
 		miro_write_reg32(ts,MIRO_PIN_IRQ,0U,irq_ctl);
+		miro_write_reg32(ts,MIRO_PIN_IRQ,8U,(irq_cfg&~0x8FU)|BIT(4)|BIT(3));
+		miro_write_reg32(ts,MIRO_PIN_IRQ,12U,0U);
 	}
 
 	/* AVDD (fixed touch rail, active high on GPIO 114). */
@@ -477,6 +490,21 @@ static int miro_hw_init(miro_touch*ts){
 			r=miro_write_reg(ts,MIRO_REG_POWER_MODE,0);
 			if(r)dev_warn(ts->dev,"clear POWER_MODE failed: %s",strerror(r));
 			msleep(20);
+		}
+		/* Make sure the sensing engine and interrupt output are enabled. */
+		rr=miro_read_reg(ts,0xEAU,&ack_val);
+		dev_info(ts->dev,"init FTS_REG_SENSE_ONOFF read: %02x (r=%d)",ack_val,rr);
+		if(!rr){
+			rr=miro_write_reg(ts,0xEAU,1);
+			dev_info(ts->dev,"enable sensing (0xEA=1): r=%d",rr);
+			msleep(10);
+		}
+		rr=miro_read_reg(ts,0xEBU,&ack_val);
+		dev_info(ts->dev,"init FTS_REG_IRQ_ONOFF read: %02x (r=%d)",ack_val,rr);
+		if(!rr){
+			rr=miro_write_reg(ts,0xEBU,1);
+			dev_info(ts->dev,"enable irq output (0xEB=1): r=%d",rr);
+			msleep(10);
 		}
 	}
 	(void)value;
