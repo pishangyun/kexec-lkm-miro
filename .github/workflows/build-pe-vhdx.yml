@@ -69,8 +69,9 @@ jobs:
           New-Item -ItemType Directory -Force signed | Out-Null
           $cer = Join-Path $PWD 'signed\miro-test.cer'
           $pfx = Join-Path $PWD 'signed\miro-test.pfx'
-          $cerObj = Export-Certificate -Cert $cert -FilePath $cer -Type CERT -Force
-          Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $ss -Force | Out-Null
+          [IO.File]::WriteAllBytes($cer, $cert.RawData)
+          [IO.File]::WriteAllBytes($pfx, $cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $pwd))
+          Test-Path $cer; Test-Path $pfx
           "CERT_THUMB=$($cert.Thumbprint)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "CERT_SUBJECT=$($cert.Subject)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           Copy-Item inputs\winufs.sys signed\winufs.sys -Force
