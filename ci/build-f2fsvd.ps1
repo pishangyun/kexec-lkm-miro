@@ -56,17 +56,28 @@ foreach ($l in 'ntoskrnl.lib', 'hal.lib', 'libcntpr.lib', 'BufferOverflowFastFai
     if (-not (Test-Path $p)) { Write-Warning "missing lib $p" }
 }
 $outSys = Join-Path $Out 'f2fsvd.sys'
-$link = @(
-    '/nologo', '/machine:arm64', '/driver', '/kernel', '/subsystem:native,10.0',
-    '/entry:DriverEntry', '/nodefaultlib', '/dynamicbase', '/nxcompat', '/tsaware:no',
-    '/guard:cf', '/opt:ref,icf', '/merge:.edata=.rdata', '/debug', '/release',
-    '/section:.text,PRE', '/section:.rdata,PR', '/section:.data,PRW', '/section:.pdata,PR',
-    '/pdb:' + (Join-Path $Out 'f2fsvd.pdb'), '/out:' + $outSys
-) + $objs + @(
-    (Join-Path $lib 'ntoskrnl.lib'), (Join-Path $lib 'hal.lib'),
-    (Join-Path $lib 'libcntpr.lib'), (Join-Path $lib 'BufferOverflowFastFailK.lib')
-)
-& $lld @link
-if ($LASTEXITCODE) { throw 'link failed' }
+New-Item -ItemType Directory -Force $Out | Out-Null
+Write-Host "LINK using $lld"
+& $lld --version 2>&1 | Select-Object -First 2
+# Run the linker from the output directory with relative output names; this avoids
+# path/argument quirks when the runner workspace is long.
+Push-Location $Out
+try {
+    $link = @(
+        '/nologo', '/machine:arm64', '/driver', '/kernel', '/subsystem:native,10.0',
+        '/entry:DriverEntry', '/nodefaultlib', '/dynamicbase', '/nxcompat', '/tsaware:no',
+        '/guard:cf', '/opt:ref,icf', '/merge:.edata=.rdata', '/debug', '/release',
+        '/section:.text,PRE', '/section:.rdata,PR', '/section:.data,PRW', '/section:.pdata,PR',
+        '/pdb:f2fsvd.pdb', '/out:f2fsvd.sys'
+    ) + $objs + @(
+        (Join-Path $lib 'ntoskrnl.lib'), (Join-Path $lib 'hal.lib'),
+        (Join-Path $lib 'libcntpr.lib'), (Join-Path $lib 'BufferOverflowFastFailK.lib')
+    )
+    Write-Host ("ARGS " + ($link -join ' '))
+    & $lld @link
+    if ($LASTEXITCODE) { throw 'link failed' }
+} finally {
+    Pop-Location
+}
 $f = Get-Item $outSys
 "f2fsvd.sys: $($f.Length) bytes sha256=$((Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower())"
