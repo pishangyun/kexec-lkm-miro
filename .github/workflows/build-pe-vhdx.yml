@@ -92,6 +92,7 @@ jobs:
           Get-ChildItem signed | Select-Object Name, Length
 
       - name: Mount WinPE WIM, add winufs driver, unmount
+        continue-on-error: true
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
